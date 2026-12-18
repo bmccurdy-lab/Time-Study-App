@@ -1,0 +1,1840 @@
+/*!
+ * Time Study Field App — app.js
+ * Version 0.1.0 · 2026-12-16 · Phase 0/1 build
+ * Screens and buttons. All the timing/export logic lives in core.js.
+ * Data never leaves the phone except when YOU export, share or back up.
+ */
+(function () {
+  'use strict';
+  const C = window.TSCore;
+  const VERSION = C.APP_VERSION;
+  const LS_KEY = 'tsfa.state.v1';
+  const $app = document.getElementById('app');
+  const $modal = document.getElementById('modal');
+  const $toast = document.getElementById('toast');
+
+  let S = C.emptyState();
+  let view = { name: 'home' };
+  const ui = {
+    selLane: {}, padCat: 'all', undo: null, wakeWanted: false, wakeLock: null,
+    exportJobIds: null, installEvt: null, profileId: null, lastIssues: [], swWaiting: null,
+  };
+  let modelCache = null;
+
+  const esc = (v) =>
+    String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isPhone = () => /android|iphone|ipad|ipod/i.test(navigator.userAgent) || isIOS();
+  const clean = (s) => String(s || '').trim().replace(/[^A-Za-z0-9-]+/g, '').slice(0, 30) || 'Study';
+
+  // =====================================================================
+  // Storage: IndexedDB (main) + localStorage mirror (crash fallback)
+  // =====================================================================
+  const Store = {
+    db: null, pending: null, busy: false,
+    async init() {
+      try {
+        this.db = await new Promise((res, rej) => {
+          const r = indexedDB.open('time-study-field-app', 1);
+          r.onupgradeneeded = () => r.result.createObjectStore('kv');
+          r.onsuccess = () => res(r.result);
+          r.onerror = () => rej(r.error);
+        });
+      } catch (e) {
+        this.db = null;
+      }
+    },
+    async read() {
+      let a = null;
+      let b = null;
+      try {
+        const raw = localStorage.getItem(LS_KEY);
+        if (raw) a = JSON.parse(raw);
+      } catch (e) { /* ignore */ }
+      if (this.db) {
+        try {
+          const raw = await new Promise((res, rej) => {
+            const q = this.db.transaction('kv', 'readonly').objectStore('kv').get('state');
+            q.onsuccess = () => res(q.result);
+            q.onerror = () => rej(q.error);
+          });
+          if (raw) b = JSON.parse(raw);
+        } catch (e) { /* ignore */ }
+      }
+      if (a && b) return (a.seq || 0) >= (b.seq || 0) ? a : b;
+      return a || b;
+    },
+    write(json) {
+      this.pending = json;
+      if (!this.busy) this.flush();
+    },
+    async flush() {
+      this.busy = true;
+      while (this.pending) {
+        const json = this.pending;
+        this.pending = null;
+        try {
+          await new Promise((res, rej) => {
+            const tx = this.db.transaction('kv', 'readwrite');
+            tx.objectStore('kv').put(json, 'state');
+            tx.oncomplete = res;
+            tx.onerror = () => rej(tx.error);
+            tx.onabort = () => rej(tx.error);
+          });
+        } catch (e) {
+          saveFailed(e);
+        }
+      }
+      this.busy = false;
+      setSaveState('saved');
+    },
+  };
+
+  function save() {
+    S.seq = (S.seq || 0) + 1;
+    S.savedAt = Date.now();
+    S.appVersion = VERSION;
+    modelCache = null;
+    let json;
+    try {
+      json = JSON.stringify(S);
+    } catch (e) {
+      saveFailed(e);
+      return;
+    }
+    let mirrored = false;
+    if (json.length < 2500000) {
+      try {
+        localStorage.setItem(LS_KEY, json);
+        mirrored = true;
+      } catch (e) { /* full */ }
+    }
+    if (!mirrored) {
+      try { localStorage.removeItem(LS_KEY); } catch (e) { /* ignore */ }
+    }
+    if (!Store.db && !mirrored) {
+      saveFailed();
+      return;
+    }
+    if (Store.db) {
+      setSaveState('saving');
+      Store.write(json);
+    } else setSaveState('saved');
+  }
+
+  let saveFailShown = 0;
+  function saveFailed() {
+    setSaveState('error');
+    if (Date.now() - saveFailShown > 30000) {
+      saveFailShown = Date.now();
+      alert('Could not save to the phone. Storage may be full.\n\nExport your jobs and save a backup now, then clear old exported jobs.');
+    }
+  }
+  function setSaveState(s) {
+    const el = document.getElementById('saveDot');
+    if (!el) return;
+    el.className = 'save ' + s;
+    el.textContent = s === 'saved' ? 'Saved ✓' : s === 'saving' ? 'Saving…' : 'Not saved!';
+  }
+
+  // =====================================================================
+  // Small UI helpers
+  // =====================================================================
+  let toastTimer = null;
+  function toast(msg, ms) {
+    $toast.textContent = msg;
+    $toast.className = 'show';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => ($toast.className = ''), ms || 2600);
+  }
+  function openModal(html) {
+    $modal.innerHTML = `<div class="overlay" data-act="modalBg"><div class="sheet" role="dialog" aria-modal="true">${html}</div></div>`;
+    const f = $modal.querySelector('[autofocus]');
+    if (f) setTimeout(() => f.focus(), 50);
+  }
+  function closeModal() {
+    $modal.innerHTML = '';
+  }
+  function go(name, params) {
+    view = Object.assign({ name }, params || {});
+    closeModal();
+    render();
+    window.scrollTo(0, 0);
+  }
+  function feedback(laneId) {
+    try { if (navigator.vibrate) navigator.vibrate(30); } catch (e) { /* ignore */ }
+    requestAnimationFrame(() => {
+      const el = document.querySelector(`[data-lane-card="${laneId}"]`);
+      if (el) {
+        el.classList.remove('flash');
+        void el.offsetWidth;
+        el.classList.add('flash');
+      }
+    });
+  }
+  function getJob(id) {
+    return S.jobs.find((j) => j.id === id) || null;
+  }
+  function getModel(st) {
+    if (!modelCache || modelCache.studyId !== st.id) {
+      modelCache = { studyId: st.id, model: C.buildModel(S, st), cycles: C.cycleMapForStudy(S, st) };
+    }
+    return modelCache;
+  }
+  function valClass(v) {
+    return v === 'VA' ? 'v-va' : v === 'NVAN' ? 'v-nvan' : v === 'NVA' ? 'v-nva' : 'v-none';
+  }
+  function markPackDirty(st) {
+    st.packDirty = true;
+  }
+  function bytesText(n) {
+    return n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+  }
+  function pickFile(accept, cb) {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = accept;
+    inp.onchange = () => {
+      const f = inp.files && inp.files[0];
+      if (!f) return;
+      const r = new FileReader();
+      r.onload = () => cb(String(r.result), f.name);
+      r.readAsText(f);
+    };
+    inp.click();
+  }
+  /** Share sheet on phones (OneDrive / Outlook / Teams); download elsewhere. Must be called from a tap. */
+  function saveBlob(blob, name) {
+    let file = null;
+    try { file = new File([blob], name, { type: blob.type }); } catch (e) { /* old browser */ }
+    if (file && isPhone() && navigator.canShare && navigator.canShare({ files: [file] })) {
+      return navigator
+        .share({ files: [file], title: name })
+        .then(() => 'shared')
+        .catch((e) => (e && e.name === 'AbortError' ? 'cancelled' : download()));
+    }
+    return Promise.resolve(download());
+    function download() {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        URL.revokeObjectURL(url);
+        a.remove();
+      }, 5000);
+      return 'downloaded';
+    }
+  }
+  function parseClock(str, baseTs) {
+    const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(String(str || '').trim());
+    if (!m) return null;
+    const d = new Date(baseTs);
+    d.setHours(+m[1], +m[2], +(m[3] || 0), 0);
+    return d.getTime();
+  }
+  function baseTsForJob(job) {
+    const [y, mo, d] = job.date.split('-').map(Number);
+    return new Date(y, mo - 1, d, 12, 0, 0).getTime();
+  }
+
+  // =====================================================================
+  // Shared pieces
+  // =====================================================================
+  function header(title, sub, back) {
+    return `<header class="bar">
+      ${back ? `<button class="icon" data-act="go" data-to="${esc(back)}" aria-label="Back">‹</button>` : '<span class="logo">⏱</span>'}
+      <div class="grow"><div class="title">${esc(title)}</div>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div>
+      <span id="saveDot" class="save saved">Saved ✓</span>
+    </header>`;
+  }
+  function footer() {
+    return `<footer class="foot">Time Study Field App v${VERSION} · data stays on this phone until you export
+      ${ui.swWaiting ? '<br><button class="btn small primary" data-act="applyUpdate">Update ready — tap to load the new version</button>' : ''}</footer>`;
+  }
+  function installBanner() {
+    if (isStandalone()) return '';
+    if (isIOS()) {
+      return `<section class="card warn"><b>Install this app first (iPhone)</b>
+        <ol class="tight"><li>Tap the <b>Share</b> button in Safari.</li><li>Tap <b>Add to Home Screen</b>, then <b>Add</b>.</li><li>Open it from the new icon.</li></ol>
+        <p class="muted">Why: in a normal Safari tab, the phone can delete this website's data after 7 days without use. The installed app keeps its own storage.</p></section>`;
+    }
+    return `<section class="card warn"><b>Install this app for offline use</b>
+      ${ui.installEvt ? '<p><button class="btn primary" data-act="install">Install app</button></p>' : '<p>Chrome menu <b>⋮</b> → <b>Install app</b> (or <b>Add to Home screen</b>).</p>'}
+      <p class="muted">Running in a browser tab works, but the installed app is safer for your data and opens without signal.</p></section>`;
+  }
+  function crewBriefingHtml() {
+    return `<div class="briefing">
+      <h2>Quick note for the crew</h2>
+      <p><b>What I'm doing:</b> timing the steps of today's job.</p>
+      <p><b>What we study:</b> the process, not the person. We're looking for waiting, extra trips, missing material and paperwork that slow the job down.</p>
+      <p><b>What gets written down:</b> each step, its start and end time, and your role (for example "GLW"). Names are optional.</p>
+      <p><b>How it's used:</b> combined with other jobs into a study summary to find fixes.</p>
+      <p><b>What I need from you:</b> just work the way you normally would. If you talk to me, I'll mark that time so it doesn't count against the job.</p>
+      <p>Questions at any time — just ask.</p>
+    </div>`;
+  }
+
+  // =====================================================================
+  // HOME
+  // =====================================================================
+  function scrHome() {
+    const st = C.study(S);
+    let h = header('Time Study', 'Field app · v' + VERSION);
+    h += installBanner();
+    if (!S.studies.length) {
+      h += `<section class="card"><h2>Welcome</h2>
+        <p>Start by creating a <b>study</b>. A study holds its own task list, settings and export columns. You can start timing right away in <b>open mode</b> and build the task list after a day or two.</p>
+        <label>Study name<input id="newStudyName" placeholder="e.g., Riser change study 2027" autocomplete="off"></label>
+        <div class="row"><button class="btn primary" data-act="createStudy">Create study</button><button class="btn" data-act="loadPack">Load a study pack file</button></div>
+        <p class="muted">Moving from another phone? <button class="link" data-act="go" data-to="backup">Restore a backup</button></p></section>`;
+      return h + `<section class="card"><button class="btn block" data-act="go" data-to="help">How to use this app (5 min)</button></section>` + footer();
+    }
+    const activeTasks = st.tasks.filter((t) => !t.hidden).length;
+    h += `<section class="card"><label>Current study<select data-chg="pickStudy">${S.studies
+      .map((s) => `<option value="${s.id}" ${s.id === st.id ? 'selected' : ''}>${esc(s.name)} · pack v${s.packVersion}</option>`)
+      .join('')}</select></label>
+      <p class="muted">${activeTasks ? `${activeTasks} task codes in ${st.categories.length} categories.` : '<b>Open mode</b> — no task codes yet. Name steps as you go, then build the task list in Study setup.'}</p></section>`;
+
+    const active = S.jobs.filter((j) => j.status === 'active');
+    active.forEach((j) => {
+      h += `<section class="card hi"><div class="row between"><div><b>Job in progress: ${esc(j.code)}</b><div class="muted">${esc(j.location || 'No address')} · ${esc(j.date)}</div></div>
+        <button class="btn primary" data-act="openJob" data-job="${j.id}">Resume</button></div></section>`;
+    });
+
+    const unexported = S.jobs.filter((j) => j.status === 'ended' && !j.exportedAt);
+    if (unexported.length) {
+      h += `<section class="card warn"><b>${unexported.length} finished job${unexported.length > 1 ? 's' : ''} not exported yet.</b>
+        <p class="muted">Export to Excel and save to OneDrive or Teams so the data is safe off the phone.</p>
+        <button class="btn primary" data-act="go" data-to="export">Export now</button></section>`;
+    }
+    const lastB = S.lastBackupAt ? C.ymd(S.lastBackupAt) + ' ' + C.fmtClock(S.lastBackupAt).slice(0, 5) : 'never';
+    h += `<nav class="grid">
+      <button class="tile primary" data-act="go" data-to="newjob"><span>▶</span>Start a new job</button>
+      <button class="tile" data-act="go" data-to="export"><span>⇪</span>Export to Excel</button>
+      <button class="tile" data-act="go" data-to="study"><span>☰</span>Study setup<small>task list · lists · pack</small></button>
+      <button class="tile" data-act="go" data-to="jobs"><span>▤</span>Jobs<small>${S.jobs.filter((j) => j.studyId === st.id).length} in this study</small></button>
+      <button class="tile" data-act="go" data-to="backup"><span>⛁</span>Backup &amp; restore<small>last: ${esc(lastB)}</small></button>
+      <button class="tile" data-act="go" data-to="help"><span>?</span>How to use</button>
+    </nav>`;
+    const size = (localStorage.getItem(LS_KEY) || JSON.stringify(S)).length;
+    h += `<p class="muted center">Using about ${bytesText(size)} on this phone.</p>`;
+    return h + footer();
+  }
+
+  // =====================================================================
+  // NEW JOB (job card) — smart defaults carry over from the last job
+  // =====================================================================
+  function scrNewJob() {
+    const st = C.study(S);
+    if (!st) return go('home'), null;
+    const last = S.last && S.last.studyId === st.id ? S.last : S.last || {};
+    const lanes = ui.draftLanes || (last.lanes && last.lanes.length ? C.clone(last.lanes) : [{ role: st.roles[0] || 'Worker', name: '', ref: false }]);
+    ui.draftLanes = lanes;
+    const roleOpts = (sel) =>
+      Array.from(new Set(st.roles.concat(sel ? [sel] : [])))
+        .map((r) => `<option ${r === sel ? 'selected' : ''}>${esc(r)}</option>`)
+        .join('');
+    const dj = ui.draftJob || (ui.draftJob = { date: C.ymd(), observer: last.observer || '', location: '', wo: '', op: '', jobType: last.jobType || st.jobTypes[0] || '', area: last.area || '' });
+    const fld = (f, extra) => `data-chg="draftField" data-f="${f}" value="${esc(dj[f])}" ${extra || ''}`;
+    let h = header('New job', st.name, 'home');
+    h += `<section class="card">
+      <div class="two"><label>Date<input type="date" id="j_date" ${fld('date')}></label>
+      <label>Observer<input id="j_obs" list="obsList" ${fld('observer', 'placeholder="Your name" autocomplete="off"')}></label></div>
+      <datalist id="obsList">${st.observers.map((o) => `<option value="${esc(o)}">`).join('')}</datalist>
+      <label>Location / address<input id="j_loc" ${fld('location', 'placeholder="e.g., 123 Main St, City" autocomplete="off"')}></label>
+      <div class="two"><label>WO #<input id="j_wo" ${fld('wo', 'inputmode="numeric" autocomplete="off"')}></label><label>Op<input id="j_op" ${fld('op', 'autocomplete="off"')}></label></div>
+      <div class="two"><label>Job type<select id="j_type" data-chg="draftField" data-f="jobType">${st.jobTypes.map((t) => `<option ${t === dj.jobType ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+      <label>Service center / area<input id="j_area" ${fld('area', 'autocomplete="off"')}></label></div>
+    </section>
+    <section class="card"><h3>Crew (up to 5 lanes)</h3>
+      <p class="muted">Roles drive the analysis. Names are optional. Tick “reference only” for people you are not studying (rows export with the exclusion reason).</p>
+      ${lanes
+        .map(
+          (l, i) => `<div class="lane-edit">
+        <span class="lane-n">${i + 1}</span>
+        <select data-chg="draftRole" data-i="${i}">${roleOpts(l.role)}</select>
+        <input data-chg="draftName" data-i="${i}" value="${esc(l.name)}" placeholder="Name (optional)" autocomplete="off">
+        <label class="check"><input type="checkbox" data-chg="draftRef" data-i="${i}" ${l.ref ? 'checked' : ''}>ref only</label>
+        ${lanes.length > 1 ? `<button class="icon small" data-act="draftDel" data-i="${i}" aria-label="Remove">✕</button>` : ''}
+      </div>`
+        )
+        .join('')}
+      ${lanes.length < 5 ? '<button class="btn small" data-act="draftAdd">+ Add worker</button>' : ''}
+    </section>
+    <section class="card"><button class="btn block" data-act="briefing">Show crew briefing card</button>
+      <button class="btn block primary big" data-act="startJob">Start job</button>
+      <p class="muted">The clock for each worker starts on the first task you tap.</p></section>`;
+    return h + footer();
+  }
+
+  // =====================================================================
+  // LIVE JOB — lanes, NEXT buttons, task pad
+  // =====================================================================
+  function backTarget(job, lane) {
+    const rows = C.laneRows(S, job.id, lane.id);
+    const cur = rows[rows.length - 1];
+    if (!cur) return null;
+    if (cur.method === 'talk' && rows.length > 1) return rows[rows.length - 2];
+    return C.previousTask(S, job, lane.id);
+  }
+
+  function scrLive() {
+    const job = getJob(view.jobId);
+    if (!job) return go('home'), null;
+    if (job.status !== 'active') return go('edit', { jobId: job.id }), null;
+    const st = C.study(S, job.studyId);
+    if (!ui.selLane[job.id] || !job.lanes.some((l) => l.id === ui.selLane[job.id])) ui.selLane[job.id] = job.lanes[0].id;
+    const selId = ui.selLane[job.id];
+    const sel = job.lanes.find((l) => l.id === selId);
+    const mc = getModel(st);
+    const m = C.jobMetrics(S, job);
+
+    let h = `<div class="topstick"><header class="bar live">
+      <button class="icon" data-act="go" data-to="home" aria-label="Home">⌂</button>
+      <div class="grow"><div class="title">${esc(job.location || job.code)}</div>
+      <div class="sub">${esc(job.code)}${job.wo ? ' · WO ' + esc(job.wo) : ''} · ${m.first ? `elapsed <span data-since="${m.first}">0:00</span>` : 'not started'}</div></div>
+      <span id="saveDot" class="save saved">Saved ✓</span>
+      <button class="icon ${ui.wakeWanted ? 'on' : ''}" data-act="wake" aria-label="Keep screen on" title="Keep screen on">☀</button>
+    </header>`;
+
+    if (ui.undo && ui.undo.jobId === job.id && Date.now() < ui.undo.until) {
+      const r = S.rows.find((x) => x.id === ui.undo.rowId);
+      if (r && !r.deleted) {
+        h += `<div id="undoBar" class="undo"><span class="what">Started <b>${esc(C.rowLabel(st, r))}</b></span>
+          <button class="btn small" data-act="undo">Undo</button>
+          <span class="muted">Started earlier:</span>
+          <button class="btn small" data-act="backdate" data-s="15">15s</button><button class="btn small" data-act="backdate" data-s="30">30s</button><button class="btn small" data-act="backdate" data-s="60">60s</button></div>`;
+      }
+    }
+
+    h += '</div><section class="lanes">';
+    job.lanes.forEach((lane) => {
+      const cur = C.openRow(S, job.id, lane.id);
+      const rows = C.laneRows(S, job.id, lane.id);
+      const last = rows[rows.length - 1];
+      const curKey = cur ? C.rowKey(cur) : last ? C.rowKey(last) : null;
+      const val = cur ? C.rowValue(st, cur) : '';
+      const preds = C.predictNext(st, mc.model, lane.role, curKey, 3);
+      const back = backTarget(job, lane);
+      const cyc = cur ? mc.cycles.map.get(cur.id) : null;
+      let cycStart = null;
+      if (cyc) {
+        const first = rows.find((r) => mc.cycles.map.get(r.id) === cyc);
+        cycStart = first ? first.start : null;
+      }
+      h += `<article class="lane ${lane.id === selId ? 'sel' : ''} ${valClass(val)}" data-lane-card="${lane.id}" data-act="selLane" data-lane="${lane.id}">
+        <div class="lane-top">
+          <span class="role">${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''}${lane.ref ? ' <em class="tag">ref only</em>' : ''}</span>
+          <button class="icon small" data-act="laneMenu" data-lane="${lane.id}" aria-label="Worker options">⋯</button>
+        </div>
+        <div class="lane-mid">
+          <div class="cur">${cur ? esc(C.rowLabel(st, cur)) : `<span class="muted">${lane.stopped ? 'Stopped — tap a task to restart' : 'Tap a task to start'}</span>`}
+            ${cur && cur.excl ? `<div class="tag warn">${esc(cur.excl)}</div>` : ''}</div>
+          ${cur ? `<button class="vbadge ${valClass(val)}" data-act="cycleValue" data-row="${cur.id}" title="Tap to change Value">${esc(val || 'Value?')}${cur.value ? '*' : ''}</button>` : ''}
+          <div class="timer">${cur ? `<span data-since="${cur.start}">0:00</span>` : ''}</div>
+        </div>
+        ${cyc ? `<div class="cycle">Cycle ${cyc} · <span data-since="${cycStart}">0:00</span>${mc.cycles.avgSec ? ' · typical ' + C.fmtDur(mc.cycles.avgSec) : ''}</div>` : ''}
+        <div class="next-row">
+          ${preds
+            .map(
+              (p, i) => `<button class="${i === 0 ? 'next' : 'alt'} ${valClass(p.key.startsWith('T:') ? (C.taskById(st, p.key.slice(2)) || {}).value : '')}" data-act="next" data-lane="${lane.id}" data-key="${esc(p.key)}" data-i="${i}">
+              ${i === 0 ? '<small>NEXT</small>' : ''}${esc(C.keyLabel(st, p.key))}${p.pct != null ? ` <small>${p.pct}%</small>` : ''}</button>`
+            )
+            .join('')}
+          ${back ? `<button class="back" data-act="back" data-lane="${lane.id}" title="Back to previous task">↩ ${esc(C.rowLabel(st, back))}</button>` : ''}
+        </div>
+      </article>`;
+    });
+    h += '</section>';
+
+    // Task pad for the selected worker
+    const tasks = C.orderedTasks(st).filter((t) => !t.hidden);
+    h += `<section class="pad"><div class="pad-head">Task pad for <b>${esc(sel.role)}${sel.name ? ' · ' + esc(sel.name) : ''}</b> <span class="muted">(tap a worker card to switch)</span></div>`;
+    if (tasks.length) {
+      const cats = st.categories.filter((c) => tasks.some((t) => t.catId === c.id));
+      h += `<div class="chips">${['all']
+        .concat(cats.map((c) => c.id))
+        .map((id) => `<button class="chip ${ui.padCat === id ? 'on' : ''}" data-act="padCat" data-cat="${id}">${id === 'all' ? 'All' : esc(C.catById(st, id).name)}</button>`)
+        .join('')}</div>`;
+      const shown = ui.padCat === 'all' ? tasks : tasks.filter((t) => t.catId === ui.padCat);
+      h += `<div class="taskgrid">${shown
+        .map((t) => `<button class="task ${valClass(t.value)}" data-act="pad" data-task="${t.id}">${esc(t.name)}</button>`)
+        .join('')}<button class="task add" data-act="newStep">+ New task</button></div>`;
+    } else {
+      const labels = C.labelSummary(S, st).slice(0, 16);
+      h += `<p class="muted">Open mode: tap <b>+ New step</b> and type or dictate a short name (e.g., “dig”). Steps you’ve used appear here for one-tap reuse.</p>
+        <div class="taskgrid">${labels.map((l) => `<button class="task v-none" data-act="padLabel" data-label="${esc(l.label)}">${esc(l.label)}</button>`).join('')}
+        <button class="task add" data-act="newStep">+ New step</button></div>`;
+    }
+    h += '</section>';
+
+    h += `<nav class="actionbar">
+      <button data-act="details"><span>✎</span>Details</button>
+      <button data-act="talk"><span>💬</span>Talk to IE</button>
+      <button data-act="note"><span>🗒</span>Note</button>
+      <button data-act="addWorker" ${job.lanes.length >= 5 ? 'disabled' : ''}><span>＋</span>Worker</button>
+      <button data-act="go" data-to="edit" data-job="${job.id}"><span>⏲</span>Edit</button>
+      <button data-act="endJob" class="danger"><span>■</span>End job</button>
+    </nav>`;
+    return h;
+  }
+
+  function doStart(job, laneId, spec, method, opts) {
+    const res = C.startTask(S, job, laneId, spec, method, opts);
+    if (res.same) {
+      toast('Already timing that for this worker.');
+      return;
+    }
+    ui.selLane[job.id] = laneId;
+    ui.undo = { rowId: res.row.id, until: Date.now() + 5000, jobId: job.id };
+    save();
+    render();
+    feedback(laneId);
+  }
+
+  // =====================================================================
+  // EDIT (timeline / row list) for a job
+  // =====================================================================
+  function scrEdit() {
+    const job = getJob(view.jobId);
+    if (!job) return go('jobs'), null;
+    const st = C.study(S, job.studyId);
+    const m = C.jobMetrics(S, job);
+    let h = header('Edit ' + job.code, job.location || '', job.status === 'active' ? null : 'jobs');
+    if (job.status === 'active') h = h.replace('<span class="logo">⏱</span>', `<button class="icon" data-act="openJob" data-job="${job.id}" aria-label="Back">‹</button>`);
+    h += `<section class="card"><h3>Job card</h3>
+      <div class="two"><label>Date<input type="date" data-chg="jobField" data-f="date" value="${esc(job.date)}"></label>
+      <label>Observer<input data-chg="jobField" data-f="observer" value="${esc(job.observer)}" list="obsList2"></label></div>
+      <datalist id="obsList2">${st.observers.map((o) => `<option value="${esc(o)}">`).join('')}</datalist>
+      <label>Location<input data-chg="jobField" data-f="location" value="${esc(job.location)}"></label>
+      <div class="two"><label>WO #<input data-chg="jobField" data-f="wo" value="${esc(job.wo)}"></label><label>Op<input data-chg="jobField" data-f="op" value="${esc(job.op)}"></label></div>
+      <div class="two"><label>Job type<select data-chg="jobField" data-f="jobType">${Array.from(new Set(st.jobTypes.concat(job.jobType ? [job.jobType] : [])))
+        .map((t) => `<option ${t === job.jobType ? 'selected' : ''}>${esc(t)}</option>`)
+        .join('')}</select></label>
+      <label>Area<input data-chg="jobField" data-f="area" value="${esc(job.area)}"></label></div>
+      <p class="muted">Elapsed ${C.fmtDur(m.elapsedSec)} · logged ${C.fmtDur(m.loggedSec)} · crew ${m.crew} · VA ${m.vaPct}% · NVAN ${m.nvanPct}% · NVA ${m.nvaPct}% · data quality ${m.dqPct}%</p>
+    </section>`;
+    job.lanes.forEach((lane) => {
+      const rows = C.laneRows(S, job.id, lane.id);
+      h += `<section class="card"><div class="row between"><h3>${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''}${lane.ref ? ' <em class="tag">ref only</em>' : ''}</h3>
+        <button class="btn small" data-act="addRow" data-lane="${lane.id}">+ Add row</button></div>
+        ${rows.length ? '' : '<p class="muted">No rows yet.</p>'}
+        ${rows
+          .map((r) => {
+            const v = C.rowValue(st, r);
+            return `<button class="rowline ${valClass(v)}" data-act="editRow" data-row="${r.id}">
+            <span class="t">${C.fmtClock(r.start)}–${r.end ? C.fmtClock(r.end) : '<b>running</b>'}</span>
+            <span class="l">${esc(C.rowLabel(st, r))}${r.desc ? ` <small>· ${esc(r.desc)}</small>` : ''}</span>
+            <span class="d">${C.fmtDur(C.durSec(r))}</span>
+            <span class="f">${esc(v || '—')}${r.excl ? ' · excl' : ''}${r.edited ? ' · edited' : ''}${r.auto && r.auto.length ? ' · auto' : ''}${r.note ? ' · note' : ''}</span>
+          </button>`;
+          })
+          .join('')}
+      </section>`;
+    });
+    const notes = S.notes.filter((n) => n.jobId === job.id);
+    if (notes.length) {
+      h += `<section class="card"><h3>General notes (Notes_Log)</h3>${notes.map((n) => `<p><b>${C.fmtClock(n.t).slice(0, 5)}</b> ${esc(n.text)}</p>`).join('')}</section>`;
+    }
+    h += `<section class="card"><button class="btn block" data-act="go" data-to="export">Go to export</button></section>`;
+    return h + footer();
+  }
+
+  function rowEditorHtml(st, job, row, laneId, isNew) {
+    const groups = st.categories
+      .map((c) => {
+        const ts = C.orderedTasks(st).filter((t) => t.catId === c.id && (!t.hidden || (row && row.taskId === t.id)));
+        return ts.length ? `<optgroup label="${esc(c.name)}">${ts.map((t) => `<option value="${t.id}" ${row && row.taskId === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</optgroup>` : '';
+      })
+      .join('');
+    const r = row || {};
+    const lane = job.lanes.find((l) => l.id === (r.laneId || laneId));
+    return `<h2>${isNew ? 'Add a row' : 'Edit row'} · ${esc(lane ? lane.role : '')}</h2>
+      <label>Task<select id="f_task"><option value="">(free-text step — no code)</option>${groups}</select></label>
+      <label>Free-text label / original label<input id="f_label" value="${esc(r.label || '')}" autocomplete="off"></label>
+      <div class="two"><label>Start (hh:mm:ss)<input id="f_start" type="time" step="1" value="${r.start ? C.fmtClock(r.start) : ''}"></label>
+      <label>End (hh:mm:ss)<input id="f_end" type="time" step="1" value="${r.end ? C.fmtClock(r.end) : ''}"></label></div>
+      <label>Task description<input id="f_desc" value="${esc(r.desc || '')}" list="phraseList" autocomplete="off"></label>
+      <label>Row note (Notes column)<textarea id="f_note" rows="2">${esc(r.note || '')}</textarea></label>
+      <div class="two"><label>Value<select id="f_value">${['', 'VA', 'NVAN', 'NVA'].map((v) => `<option value="${v}" ${(r.value || '') === v ? 'selected' : ''}>${v || 'Task default'}</option>`).join('')}</select></label>
+      <label>Excluded<select id="f_excl"><option value="">Not excluded</option>${Array.from(new Set(st.exclusions.concat(r.excl ? [r.excl] : [])))
+        .map((x) => `<option ${x === r.excl ? 'selected' : ''}>${esc(x)}</option>`)
+        .join('')}</select></label></div>
+      <datalist id="phraseList">${(S.recentPhrases || []).map((p) => `<option value="${esc(p)}">`).join('')}</datalist>
+      <div class="row"><button class="btn primary" data-act="saveRow" data-row="${r.id || ''}" data-lane="${esc(laneId || '')}">Save</button>
+      <button class="btn" data-act="closeModal">Cancel</button>
+      ${!isNew ? `<button class="btn danger" data-act="deleteRow" data-row="${r.id}">Delete row</button>` : ''}</div>
+      <p class="muted">Changes are flagged “edited” and the original is kept in the raw event log.</p>`;
+  }
+
+  // =====================================================================
+  // JOBS list
+  // =====================================================================
+  function scrJobs() {
+    const st = C.study(S);
+    if (!st) return go('home'), null;
+    const jobs = S.jobs.filter((j) => j.studyId === st.id).sort((a, b) => b.num - a.num);
+    let h = header('Jobs', st.name, 'home');
+    if (!jobs.length) h += '<section class="card"><p>No jobs yet.</p></section>';
+    jobs.forEach((j) => {
+      const m = C.jobMetrics(S, j);
+      h += `<section class="card"><div class="row between"><div><b>${esc(j.code)}</b> · ${esc(j.date)}<div class="muted">${esc(j.location || 'No address')} · ${m.rows} rows · ${C.fmtDur(m.elapsedSec)}</div>
+        <div>${j.status === 'active' ? '<em class="tag hi">in progress</em>' : j.exportedAt ? '<em class="tag ok">exported</em>' : '<em class="tag warn">not exported</em>'}</div></div>
+        <div class="col"><button class="btn small" data-act="openJob" data-job="${j.id}">${j.status === 'active' ? 'Resume' : 'Open'}</button>
+        ${j.status !== 'active' ? `<button class="btn small" data-act="reopenJob" data-job="${j.id}">Re-open</button>` : ''}
+        <button class="btn small danger" data-act="deleteJob" data-job="${j.id}">Delete</button></div></div></section>`;
+    });
+    return h + footer();
+  }
+
+  // =====================================================================
+  // STUDY SETUP — task list builder, labels & re-code, lists, study pack
+  // =====================================================================
+  function scrStudy() {
+    const st = C.study(S);
+    if (!st) return go('home'), null;
+    const tab = view.tab || 'tasks';
+    let h = header('Study setup', st.name + ' · pack v' + st.packVersion + (st.packDirty ? ' (changed)' : ''), 'home');
+    h += `<div class="tabs">${[
+      ['tasks', 'Task list'],
+      ['labels', 'Labels & re-code'],
+      ['lists', 'Lists & settings'],
+      ['pack', 'Study pack'],
+    ]
+      .map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="studyTab" data-tab="${k}">${l}</button>`)
+      .join('')}</div>`;
+    if (tab === 'tasks') h += studyTasks(st);
+    if (tab === 'labels') h += studyLabels(st);
+    if (tab === 'lists') h += studyLists(st);
+    if (tab === 'pack') h += studyPackTab(st);
+    return h + footer();
+  }
+
+  function studyTasks(st) {
+    let h = `<section class="card"><p class="muted">Each category is a group of buttons. The <b>order</b> here is also the first guess for the NEXT button until the app has learned from your taps. Button color = default Value (green VA, amber NVAN, red NVA, grey not set).</p>
+      <div class="row"><button class="btn" data-act="addCat">+ Category</button><button class="btn" data-act="wbsPaste">Paste a WBS</button></div></section>`;
+    const usage = new Map();
+    C.liveRows(S).forEach((r) => r.taskId && usage.set(r.taskId, (usage.get(r.taskId) || 0) + 1));
+    st.categories.forEach((c, ci) => {
+      const ts = C.orderedTasks(st).filter((t) => t.catId === c.id);
+      h += `<section class="card"><div class="cat-head">
+        <input class="catname" data-chg="catName" data-id="${c.id}" value="${esc(c.name)}" aria-label="Category name">
+        <button class="icon small" data-act="catMove" data-id="${c.id}" data-d="-1" ${ci === 0 ? 'disabled' : ''} aria-label="Move up">↑</button>
+        <button class="icon small" data-act="catMove" data-id="${c.id}" data-d="1" ${ci === st.categories.length - 1 ? 'disabled' : ''} aria-label="Move down">↓</button>
+        <button class="icon small" data-act="catDel" data-id="${c.id}" aria-label="Delete category">✕</button></div>
+        <div class="row small-gap"><span class="muted">Set all to:</span>${C.VALUES.map((v) => `<button class="btn tiny ${valClass(v)}" data-act="catValue" data-id="${c.id}" data-v="${v}">${v}</button>`).join('')}</div>
+        ${ts
+          .map(
+            (t, ti) => `<div class="task-edit ${t.hidden ? 'hidden-task' : ''}">
+          <span class="swatch ${valClass(t.value)}"></span>
+          <input data-chg="taskName" data-id="${t.id}" value="${esc(t.name)}" aria-label="Task name">
+          <select data-chg="taskValue" data-id="${t.id}" aria-label="Default value">${['', 'VA', 'NVAN', 'NVA'].map((v) => `<option value="${v}" ${t.value === v ? 'selected' : ''}>${v || '—'}</option>`).join('')}</select>
+          <button class="icon small" data-act="taskMove" data-id="${t.id}" data-d="-1" ${ti === 0 ? 'disabled' : ''} aria-label="Up">↑</button>
+          <button class="icon small" data-act="taskMove" data-id="${t.id}" data-d="1" ${ti === ts.length - 1 ? 'disabled' : ''} aria-label="Down">↓</button>
+          <button class="btn tiny" data-act="taskHide" data-id="${t.id}">${t.hidden ? 'Show' : 'Hide'}</button>
+          ${usage.get(t.id) ? `<small class="muted">${usage.get(t.id)} rows</small>` : `<button class="icon small" data-act="taskDel" data-id="${t.id}" aria-label="Delete">✕</button>`}
+        </div>`
+          )
+          .join('')}
+        <div class="row"><input id="newTask_${c.id}" placeholder="New task, e.g., 301 Trench / Dig" autocomplete="off"><button class="btn small" data-act="addTask" data-id="${c.id}">Add</button></div>
+      </section>`;
+    });
+    if (!st.categories.length) h += '<section class="card"><p>No task list yet — the study is in <b>open mode</b>. Time a day or two with free-text steps, then build the list here (or paste a WBS from a past study).</p></section>';
+    return h;
+  }
+
+  function studyLabels(st) {
+    const labels = C.labelSummary(S, st);
+    const opts = (sel) =>
+      st.categories
+        .map((c) => {
+          const ts = C.orderedTasks(st).filter((t) => t.catId === c.id && !t.hidden);
+          return ts.length ? `<optgroup label="${esc(c.name)}">${ts.map((t) => `<option value="${t.id}" ${t.id === sel ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</optgroup>` : '';
+        })
+        .join('');
+    let h = `<section class="card"><h3>Free-text steps (open mode)</h3><p class="muted">Steps you named in the field, grouped. Pick the task code each one belongs to and tap <b>Re-code</b>. The original words stay in Task Description and the raw log is untouched.</p>`;
+    if (!labels.length) h += '<p>No free-text steps waiting to be coded.</p>';
+    labels.forEach((l, i) => {
+      h += `<div class="label-line"><div><b>${esc(l.label)}</b><div class="muted">${l.n}× · total ${C.fmtDur(l.sec)} · avg ${C.fmtDur(l.sec / l.n)}</div></div>
+        <div class="row"><select id="rc_${i}"><option value="">Choose task…</option>${opts()}</select>
+        <button class="btn small primary" data-act="recode" data-i="${i}" data-key="${esc(l.key)}">Re-code</button>
+        <button class="btn small" data-act="labelToTask" data-key="${esc(l.key)}" data-label="${esc(l.label)}">Make new task</button></div></div>`;
+    });
+    h += '</section>';
+    const used = st.tasks.filter((t) => C.liveRows(S).some((r) => r.taskId === t.id));
+    h += `<section class="card"><h3>Move rows from one code to another</h3><p class="muted">Use when two codes should be one, or a code was renamed into a new one. The old code’s wording is kept as the original label.</p>
+      <label>From<select id="rc_from"><option value="">Choose…</option>${used.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select></label>
+      <label>To<select id="rc_to"><option value="">Choose…</option>${opts()}</select></label>
+      <button class="btn" data-act="recodeTask">Move rows</button></section>`;
+    return h;
+  }
+
+  function studyLists(st) {
+    const list = (f, label, hint) =>
+      `<label>${label}<textarea rows="4" data-chg="studyList" data-f="${f}">${esc((st[f] || []).join('\n'))}</textarea></label>${hint ? `<p class="muted">${hint}</p>` : ''}`;
+    const excl = (sel) => st.exclusions.map((x) => `<option ${x === sel ? 'selected' : ''}>${esc(x)}</option>`).join('');
+    const cycOpts = ['auto', 'none'].concat(C.orderedTasks(st).filter((t) => !t.hidden).map((t) => 'T:' + t.id));
+    const cs = C.cycleStartKey(S, st);
+    return `<section class="card"><label>Study name<input data-chg="studyField" data-f="name" value="${esc(st.name)}"></label>
+      ${list('observers', 'Observers (one per line)', 'Pick-list on the job card so names are spelled the same every time.')}
+      ${list('roles', 'Worker roles (one per line)', 'e.g., GLW, TMO, Operator, Dump truck.')}
+      ${list('jobTypes', 'Job types (one per line)')}
+      ${list('exclusions', 'Exclusion reasons (one per line)', 'Use the exact wording your template expects in the Excluded column.')}
+      <label>Reason used by “Talk to IE”<select data-chg="studyField" data-f="talkReason">${excl(st.talkReason)}</select></label>
+      <label>Reason used for “reference only” workers<select data-chg="studyField" data-f="refReason">${excl(st.refReason)}</select></label></section>
+      <section class="card"><h3>Cycles</h3><p class="muted">A new cycle starts each time a worker begins this task. “Auto” uses the most common first work step of each job${cs ? ` (now: <b>${esc(C.keyLabel(st, cs))}</b>)` : ''}.</p>
+      <label>Cycle starts at<select data-chg="studyField" data-f="cycleStart">${cycOpts
+        .map((k) => `<option value="${esc(k)}" ${st.cycleStart === k ? 'selected' : ''}>${k === 'auto' ? 'Auto' : k === 'none' ? 'Do not number cycles' : esc(C.keyLabel(st, k))}</option>`)
+        .join('')}</select></label></section>
+      <section class="card"><h3>Export check (auto-tidy)</h3>
+      <div class="three"><label>Tiny row (sec)<input type="number" min="0" max="30" data-chg="tidy" data-f="tinySec" value="${st.tidy.tinySec}"></label>
+      <label>Fill gaps up to (sec)<input type="number" min="0" max="900" data-chg="tidy" data-f="gapFillSec" value="${st.tidy.gapFillSec}"></label>
+      <label>Long task (min)<input type="number" min="5" max="600" data-chg="tidy" data-f="longMin" value="${st.tidy.longMin}"></label></div></section>`;
+  }
+
+  function studyPackTab(st) {
+    return `<section class="card"><h3>Study pack file</h3>
+      <p>One small file with this study’s task list, lists, settings and export profiles. Share it through OneDrive or Teams so every observer uses the same codes. <b>Job data is not included.</b></p>
+      <p class="muted">Current: ${esc(st.name)} v${st.packVersion}${st.packDirty ? ' — changed since last save; saving will make v' + (st.packVersion + 1) : ''}.</p>
+      <div class="row"><button class="btn primary" data-act="savePack">Save study pack</button><button class="btn" data-act="loadPack">Load a study pack</button></div></section>
+      <section class="card"><h3>Other studies</h3><div class="row"><input id="newStudyName" placeholder="New study name" autocomplete="off"><button class="btn" data-act="createStudy">Create</button></div>
+      <button class="btn danger small" data-act="deleteStudy">Delete this study</button></section>`;
+  }
+
+  // =====================================================================
+  // EXPORT — pick jobs, profile, check & tidy, create Excel
+  // =====================================================================
+  function scrExport() {
+    const st = C.study(S);
+    if (!st) return go('home'), null;
+    const jobs = S.jobs.filter((j) => j.studyId === st.id).sort((a, b) => b.num - a.num);
+    if (!ui.exportJobIds) ui.exportJobIds = jobs.filter((j) => j.status === 'ended' && !j.exportedAt).map((j) => j.id);
+    ui.exportJobIds = ui.exportJobIds.filter((id) => jobs.some((j) => j.id === id));
+    const sel = ui.exportJobIds;
+    const profile = st.profiles.find((p) => p.id === st.activeProfileId) || st.profiles[0];
+    let h = header('Export to Excel', st.name, 'home');
+    h += `<section class="card"><h3>1 · Jobs to include</h3>${jobs.length ? '' : '<p>No jobs yet.</p>'}
+      ${jobs
+        .map(
+          (j) => `<label class="check line"><input type="checkbox" data-chg="expJob" data-job="${j.id}" ${sel.includes(j.id) ? 'checked' : ''}>
+        <b>${esc(j.code)}</b> ${esc(j.date)} · ${esc(j.location || '')} ${j.status === 'active' ? '<em class="tag hi">in progress</em>' : j.exportedAt ? '<em class="tag ok">exported</em>' : '<em class="tag warn">new</em>'}</label>`
+        )
+        .join('')}</section>`;
+    h += `<section class="card"><h3>2 · Columns (export profile)</h3>
+      <div class="row"><select data-chg="pickProfile">${st.profiles.map((p) => `<option value="${p.id}" ${p.id === profile.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+      <button class="btn small" data-act="go" data-to="profile">Choose columns…</button></div>
+      <p class="muted">Main sheet <b>${esc(profile.sheetName)}</b>: ${profile.cols.map((c) => esc(c.header)).join(' | ')}</p>
+      <p class="muted">Always included too: Jobs, Row_Extras, Notes_Log, Raw_Event_Log, Mobile_Text, Export_Info.</p></section>`;
+
+    const issues = sel.length ? C.checkJobs(S, st, sel) : [];
+    ui.lastIssues = issues;
+    const fixes = issues.filter((i) => i.sev === 'fix' && !i.optional && i.fix.kind !== 'endNow');
+    const optional = issues.filter((i) => i.sev === 'fix' && (i.optional || i.fix.kind === 'endNow'));
+    const warns = issues.filter((i) => i.sev === 'warn');
+    h += `<section class="card"><h3>3 · Check before saving</h3>`;
+    if (!sel.length) h += '<p class="muted">Tick at least one job.</p>';
+    else if (!issues.length) h += '<p class="ok-text">✓ No problems found.</p>';
+    if (fixes.length) {
+      h += `<p><b>${fixes.length} suggested fix${fixes.length > 1 ? 'es' : ''}</b> (tiny rows, small gaps, overlaps). Originals stay in the raw log; fixed rows are marked “auto”.</p>
+        <button class="btn primary" data-act="tidyAll">Accept all suggested fixes</button>
+        ${fixes.map(issueHtml).join('')}`;
+    }
+    if (optional.length) h += `<p><b>Needs your call</b></p>${optional.map(issueHtml).join('')}`;
+    if (warns.length) h += `<p><b>Please check</b> (no automatic fix)</p>${warns.map(issueHtml).join('')}`;
+    h += '</section>';
+
+    const running = issues.some((i) => i.type === 'running');
+    h += `<section class="card"><h3>4 · Save</h3>
+      <button class="btn primary block big" data-act="doExport" ${sel.length ? '' : 'disabled'}>Create Excel file</button>
+      ${running ? '<p class="muted">Some tasks are still running — they will export with a blank End Time unless you end them first.</p>' : ''}
+      <div class="row"><button class="btn" data-act="copyRows" data-hdr="0" ${sel.length ? '' : 'disabled'}>Copy rows (no header)</button>
+      <button class="btn" data-act="copyRows" data-hdr="1" ${sel.length ? '' : 'disabled'}>Copy with header</button></div>
+      <p class="muted">Copy = fastest path when the workbook is already open: click the first empty row of the target sheet and paste.</p></section>`;
+    return h + footer();
+  }
+
+  function issueHtml(i) {
+    return `<div class="issue ${i.sev}"><div><small class="muted">${esc(i.who)}</small><br>${esc(i.text)}</div>
+      ${i.fix ? `<button class="btn small" data-act="fixOne" data-id="${i.id}">${esc(i.fixText)}</button>` : ''}
+      <button class="btn small ghost" data-act="go" data-to="edit" data-job="${i.jobId}">Open</button></div>`;
+  }
+
+  // =====================================================================
+  // EXPORT PROFILE builder — tick, order, rename, match my template
+  // =====================================================================
+  const CORE_HEADERS = new Map([
+    ['date', 'Date'], ['observer', 'Engineer'], ['location', 'Location'], ['value', 'Value'], ['category', 'Category'], ['taskCode', 'Task Code'],
+    ['desc', 'Task Description'], ['start', 'Start Time'], ['end', 'End Time'], ['duration', 'Duration'], ['note', 'Notes'], ['worker', 'Tech (helper)'], ['excluded', 'Excluded'],
+  ]);
+  function scrProfile() {
+    const st = C.study(S);
+    if (!st) return go('home'), null;
+    const p = st.profiles.find((x) => x.id === (ui.profileId || st.activeProfileId)) || st.profiles[0];
+    ui.profileId = p.id;
+    let h = header('Export columns', st.name, 'export');
+    h += `<section class="card"><div class="row"><select data-chg="editProfile">${st.profiles.map((x) => `<option value="${x.id}" ${x.id === p.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>
+      <div class="two"><label>Profile name<input data-chg="profField" data-f="name" value="${esc(p.name)}"></label>
+      <label>Main sheet name<input data-chg="profField" data-f="sheetName" value="${esc(p.sheetName)}" maxlength="31"></label></div>
+      <div class="row"><button class="btn small" data-act="profNew">New (A–M)</button><button class="btn small" data-act="profDup">Duplicate</button>
+      ${st.profiles.length > 1 ? '<button class="btn small danger" data-act="profDel">Delete</button>' : ''}
+      <button class="btn small primary" data-act="profUse">Use for export</button></div>
+      ${p.id === st.activeProfileId ? '<p class="ok-text">✓ This profile is used for export.</p>' : ''}</section>`;
+    h += `<section class="card"><h3>Column order (left → right)</h3><p class="muted">Rename a header to match your template exactly. Report macros find columns by header name.</p>
+      ${p.cols
+        .map((c, i) => {
+          const f = C.FIELD_MAP.get(c.field);
+          return `<div class="col-edit"><span class="lane-n">${String.fromCharCode(65 + (i % 26))}${i >= 26 ? Math.floor(i / 26) : ''}</span>
+          <input data-chg="colHeader" data-i="${i}" value="${esc(c.header)}" aria-label="Header">
+          <small class="muted">${f ? esc(f.label) : '(blank — no app field)'}</small>
+          <button class="icon small" data-act="colMove" data-i="${i}" data-d="-1" ${i === 0 ? 'disabled' : ''}>↑</button>
+          <button class="icon small" data-act="colMove" data-i="${i}" data-d="1" ${i === p.cols.length - 1 ? 'disabled' : ''}>↓</button>
+          <button class="icon small" data-act="colDel" data-i="${i}">✕</button></div>`;
+        })
+        .join('')}
+      <button class="btn small" data-act="colBlank">+ Blank column</button></section>`;
+    h += `<section class="card"><h3>Tick the fields you want</h3>${C.FIELD_GROUPS.map(
+      (g) => `<h4>${esc(g)}</h4><div class="fieldgrid">${C.FIELDS.filter((f) => f.group === g)
+        .map((f) => `<label class="check"><input type="checkbox" data-chg="fieldTick" data-f="${f.key}" ${p.cols.some((c) => c.field === f.key) ? 'checked' : ''}>${esc(f.label)}</label>`)
+        .join('')}</div>`
+    ).join('')}</section>`;
+    h += `<section class="card"><h3>Match my template</h3><p class="muted">Copy the header row from the target sheet in Excel and paste it here. The app maps the columns it recognizes and leaves the rest blank so everything still lines up.</p>
+      <textarea id="matchText" rows="3" placeholder="Date	Engineer	Location	…"></textarea>
+      <button class="btn" data-act="matchTemplate">Build a profile from these headers</button></section>`;
+    return h + footer();
+  }
+
+  // =====================================================================
+  // BACKUP / RESTORE
+  // =====================================================================
+  function scrBackup() {
+    let h = header('Backup & restore', '', 'home');
+    const size = JSON.stringify(S).length;
+    h += `<section class="card"><h3>Save a backup file</h3><p>One file with everything on this phone: studies, jobs, rows, notes and the raw event log. Save it to OneDrive or send it to yourself.</p>
+      <button class="btn primary block" data-act="saveBackup">Save backup now</button>
+      <p class="muted">Last backup: ${S.lastBackupAt ? esc(C.ymd(S.lastBackupAt) + ' ' + C.fmtClock(S.lastBackupAt)) : 'never'} · data size about ${bytesText(size)}</p></section>
+      <section class="card"><h3>Restore</h3><p>Use after a lost, broken or new phone, or to combine two phones.</p>
+      <button class="btn block" data-act="restore" data-mode="merge">Add a backup to this phone (keeps what is here)</button>
+      <button class="btn block danger" data-act="restore" data-mode="replace">Replace everything with a backup</button></section>
+      <section class="card"><h3>Clear this phone</h3><p class="muted">Removes all studies and jobs from this phone. Export and back up first.</p>
+      <button class="btn danger small" data-act="wipe">Delete all data on this phone</button></section>`;
+    return h + footer();
+  }
+
+  // =====================================================================
+  // HELP
+  // =====================================================================
+  function scrHelp() {
+    let h = header('How to use', '5-minute quick start', 'home');
+    h += `<section class="card"><h3>Quick start</h3><ol>
+      <li><b>Install it</b> (Share → Add to Home Screen on iPhone; Chrome ⋮ → Install app on Android). Open it once with signal; after that it works offline.</li>
+      <li><b>Create a study.</b> No task codes yet? That’s fine — use <b>open mode</b> and name steps as you go.</li>
+      <li><b>Start a job:</b> date, observer, address, WO #, and one lane per worker (role first, name optional).</li>
+      <li><b>Time it:</b> tap a worker card, then tap the task. One tap ends the last task and starts the new one. Big <b>NEXT</b> buttons show the most likely next task — tap it when it’s right.</li>
+      <li><b>Fix mistakes:</b> <b>Undo</b> or <b>started 15/30/60 s ago</b> right after a tap; <b>↩ Back</b> returns to the task before an interruption; <b>Edit</b> changes any row later.</li>
+      <li><b>Value</b> comes from the task list. Tap the VA/NVAN/NVA badge to change it for this one row.</li>
+      <li><b>Talk to IE</b> marks time the crew spends talking to you so it’s excluded. Tap ↩ Back when they’re done.</li>
+      <li><b>End job</b>, then <b>Export</b>. The check step suggests fixes for tiny rows, small gaps and overlaps. Save the Excel file to OneDrive or Teams.</li>
+      <li>After a day or two in open mode, build the task list in <b>Study setup</b> and <b>Re-code</b> the early steps in one tap each.</li></ol></section>
+      <section class="card"><h3>Tips</h3><ul>
+      <li>Tap ☀ on the job screen to keep the screen on. If your phone doesn’t support it, set Auto-Lock to a longer time during studies.</li>
+      <li>Reminders and timers only run while the app is open on screen.</li>
+      <li>Save a backup at the end of each day. Phone storage is not a backup.</li>
+      <li>One person can follow about 2–3 active workers accurately.</li></ul></section>
+      <section class="card"><h3>Pasting into the template</h3><p>Open the export file, copy the rows from <b>${'MTS_Paste'}</b> (without the header row), and paste at the first empty row of the Master Time Study sheet in a <b>copy</b> of the workbook. Row_Extras holds extra fields; its Line # matches the same row.</p></section>
+      <section class="card"><button class="btn block" data-act="briefing">Show crew briefing card</button></section>`;
+    return h + footer();
+  }
+
+  const SCREENS = { home: scrHome, newjob: scrNewJob, live: scrLive, edit: scrEdit, jobs: scrJobs, study: scrStudy, export: scrExport, profile: scrProfile, backup: scrBackup, help: scrHelp };
+
+  function render() {
+    const fn = SCREENS[view.name] || scrHome;
+    const html = fn();
+    if (html == null) return;
+    $app.innerHTML = html;
+    $app.className = 'scr-' + view.name;
+    setSaveState(Store.busy ? 'saving' : 'saved');
+    tick();
+  }
+
+  function tick() {
+    const now = Date.now();
+    document.querySelectorAll('[data-since]').forEach((el) => {
+      const s = Number(el.dataset.since);
+      if (s) el.textContent = C.fmtDur((now - s) / 1000);
+    });
+    if (ui.undo && now >= ui.undo.until) {
+      ui.undo = null;
+      const bar = document.getElementById('undoBar');
+      if (bar) bar.remove();
+    }
+  }
+
+  // =====================================================================
+  // Actions (buttons)
+  // =====================================================================
+  const A = {
+    go: (el) => {
+      go(el.dataset.to, el.dataset.job ? { jobId: el.dataset.job } : {});
+    },
+    modalBg: () => {},
+    closeModal: () => closeModal(),
+    install: () => {
+      if (ui.installEvt) {
+        ui.installEvt.prompt();
+        ui.installEvt = null;
+        render();
+      }
+    },
+    applyUpdate: () => {
+      if (ui.swWaiting) ui.swWaiting.postMessage('skipWaiting');
+    },
+    createStudy: () => {
+      const inp = document.getElementById('newStudyName');
+      const name = (inp && inp.value.trim()) || 'New study';
+      const st = C.newStudy(name);
+      S.studies.push(st);
+      S.activeStudyId = st.id;
+      C.log(S, 'study.create', { studyId: st.id, name });
+      save();
+      go('home');
+      toast('Study created. You can start timing in open mode right away.');
+    },
+    loadPack: () =>
+      pickFile('.json,application/json', (text) => {
+        let pack;
+        try {
+          pack = JSON.parse(text);
+        } catch (e) {
+          return alert('That file could not be read as a study pack.');
+        }
+        const exists = pack && pack.study && S.studies.some((s) => s.id === pack.study.id);
+        const finish = (mode) => {
+          try {
+            const st = C.importPack(S, pack, mode);
+            S.activeStudyId = st.id;
+            save();
+            closeModal();
+            go('home');
+            toast('Loaded ' + st.name + ' v' + st.packVersion);
+          } catch (e) {
+            alert(e.message);
+          }
+        };
+        if (exists) {
+          ui.pendingPack = finish;
+          openModal(`<h2>This study is already on the phone</h2><p>Update it with the task list and settings from the file (jobs are kept), or load the file as a separate copy?</p>
+            <div class="row"><button class="btn primary" data-act="packMode" data-mode="update">Update this study</button><button class="btn" data-act="packMode" data-mode="copy">Load as a copy</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+        } else finish('new');
+      }),
+    packMode: (el) => ui.pendingPack && ui.pendingPack(el.dataset.mode),
+    openJob: (el) => {
+      const j = getJob(el.dataset.job);
+      if (!j) return;
+      go(j.status === 'active' ? 'live' : 'edit', { jobId: j.id });
+    },
+    reopenJob: (el) => {
+      const j = getJob(el.dataset.job);
+      if (!j || !confirm('Re-open ' + j.code + ' to keep timing? Workers start again on your next tap.')) return;
+      j.status = 'active';
+      j.lanes.forEach((l) => (l.stopped = true));
+      C.log(S, 'job.reopen', { studyId: j.studyId, jobId: j.id });
+      save();
+      go('live', { jobId: j.id });
+    },
+    deleteJob: (el) => {
+      const j = getJob(el.dataset.job);
+      if (!j) return;
+      const warn = j.exportedAt ? '' : '\n\nThis job has NOT been exported.';
+      if (!confirm('Delete ' + j.code + ' and all its rows from this phone?' + warn)) return;
+      if (!j.exportedAt && !confirm('Are you sure? This cannot be undone (unless you have a backup).')) return;
+      S.rows = S.rows.filter((r) => r.jobId !== j.id);
+      S.notes = S.notes.filter((n) => n.jobId !== j.id);
+      S.jobs = S.jobs.filter((x) => x.id !== j.id);
+      C.log(S, 'job.delete', { studyId: j.studyId, code: j.code, date: j.date });
+      save();
+      render();
+    },
+    // ----- new job
+    draftAdd: () => {
+      if (ui.draftLanes.length < 5) ui.draftLanes.push({ role: C.study(S).roles[0] || 'Worker', name: '', ref: false });
+      render();
+    },
+    draftDel: (el) => {
+      ui.draftLanes.splice(+el.dataset.i, 1);
+      render();
+    },
+    briefing: () => openModal(crewBriefingHtml() + '<button class="btn block primary" data-act="closeModal">Done</button>'),
+    startJob: () => {
+      const st = C.study(S);
+      const v = (id) => (document.getElementById(id) || {}).value || '';
+      const observer = v('j_obs').trim();
+      if (!observer) return alert('Please enter the observer name.');
+      if (observer && !st.observers.includes(observer)) {
+        st.observers.push(observer);
+        markPackDirty(st);
+      }
+      const job = C.createJob(S, {
+        studyId: st.id, date: v('j_date') || C.ymd(), observer, location: v('j_loc').trim(), wo: v('j_wo').trim(), op: v('j_op').trim(),
+        jobType: v('j_type'), area: v('j_area').trim(), lanes: ui.draftLanes,
+      });
+      ui.draftLanes = null;
+      ui.draftJob = null;
+      ui.selLane[job.id] = job.lanes[0].id;
+      save();
+      try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* ignore */ }
+      go('live', { jobId: job.id });
+    },
+    // ----- live
+    selLane: (el) => {
+      const job = getJob(view.jobId);
+      ui.selLane[job.id] = el.dataset.lane;
+      render();
+    },
+    pad: (el) => {
+      const job = getJob(view.jobId);
+      doStart(job, ui.selLane[job.id], { taskId: el.dataset.task }, 'pad');
+    },
+    padLabel: (el) => {
+      const job = getJob(view.jobId);
+      doStart(job, ui.selLane[job.id], { label: el.dataset.label }, 'pad');
+    },
+    padCat: (el) => {
+      ui.padCat = el.dataset.cat;
+      render();
+    },
+    next: (el) => {
+      const job = getJob(view.jobId);
+      const k = el.dataset.key;
+      const spec = k.startsWith('T:') ? { taskId: k.slice(2) } : { label: k.slice(2) };
+      doStart(job, el.dataset.lane, spec, el.dataset.i === '0' ? 'next' : 'next-alt');
+    },
+    back: (el) => {
+      const job = getJob(view.jobId);
+      const lane = job.lanes.find((l) => l.id === el.dataset.lane);
+      const t = backTarget(job, lane);
+      if (!t) return;
+      const spec = t.taskId ? { taskId: t.taskId } : { label: t.label };
+      doStart(job, lane.id, spec, 'back', { allowSame: true, desc: t.desc, excl: t.excl && t.method !== 'talk' ? t.excl : undefined });
+    },
+    undo: () => {
+      if (!ui.undo) return;
+      C.undoStart(S, ui.undo.rowId);
+      ui.undo = null;
+      save();
+      render();
+      toast('Undone — the previous task is running again.');
+    },
+    backdate: (el) => {
+      if (!ui.undo) return;
+      C.backdate(S, ui.undo.rowId, +el.dataset.s);
+      ui.undo.until = Date.now() + 4000;
+      save();
+      render();
+      toast('Start moved ' + el.dataset.s + ' s earlier.');
+    },
+    cycleValue: (el) => {
+      const row = S.rows.find((r) => r.id === el.dataset.row);
+      if (!row) return;
+      const order = [null, 'VA', 'NVAN', 'NVA'];
+      const before = row.value;
+      row.value = order[(order.indexOf(row.value) + 1) % order.length];
+      C.log(S, 'value.override', { studyId: row.studyId, jobId: row.jobId, laneId: row.laneId, rowId: row.id, before, after: row.value });
+      save();
+      render();
+      feedback(row.laneId);
+    },
+    newStep: () => {
+      const st = C.study(S, getJob(view.jobId).studyId);
+      const recent = C.labelSummary(S, st).map((l) => l.label);
+      const coded = st.categories.length > 0;
+      openModal(`<h2>${coded ? 'New task' : 'New step'}</h2>
+        <label>Short name<input id="ns_label" list="nsList" placeholder="e.g., dig, walk to truck" autocomplete="off" autofocus></label>
+        <datalist id="nsList">${recent.map((r) => `<option value="${esc(r)}">`).join('')}</datalist>
+        <p class="muted">Tip: tap the 🎤 on your keyboard to dictate.</p>
+        ${coded ? `<label class="check"><input type="checkbox" id="ns_save" checked>Add it to the task list</label>
+        <div class="two"><label>Category<select id="ns_cat">${st.categories.map((c) => `<option value="${c.id}" ${ui.padCat === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>
+        <label>Default value<select id="ns_val"><option value="">—</option>${C.VALUES.map((v) => `<option>${v}</option>`).join('')}</select></label></div>` : ''}
+        <div class="row"><button class="btn primary" data-act="newStepGo">Start it</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+    },
+    newStepGo: () => {
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      const label = document.getElementById('ns_label').value.trim();
+      if (!label) return;
+      const saveIt = document.getElementById('ns_save');
+      closeModal();
+      if (saveIt && saveIt.checked) {
+        const catId = document.getElementById('ns_cat').value;
+        let t = st.tasks.find((x) => C.normLabel(x.name) === C.normLabel(label));
+        if (!t) {
+          t = { id: C.uid('t'), name: label, code: C.parseCode(label), catId, value: document.getElementById('ns_val').value, order: st.tasks.filter((x) => x.catId === catId).length, hidden: false };
+          st.tasks.push(t);
+          markPackDirty(st);
+          C.log(S, 'task.add', { studyId: st.id, task: C.clone(t), where: 'field' });
+        }
+        doStart(job, ui.selLane[job.id], { taskId: t.id }, 'new');
+      } else doStart(job, ui.selLane[job.id], { label }, 'new');
+    },
+    details: () => {
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      const row = C.openRow(S, job.id, ui.selLane[job.id]);
+      if (!row) return toast('This worker has no running task. Use Edit for past rows.');
+      openModal(`<h2>Details · ${esc(C.rowLabel(st, row))}</h2>
+        <label>Task description<input id="d_desc" value="${esc(row.desc)}" list="phraseList" placeholder="What exactly is happening (optional)" autocomplete="off"></label>
+        <datalist id="phraseList">${(S.recentPhrases || []).map((p) => `<option value="${esc(p)}">`).join('')}</datalist>
+        <label>Row note (goes to the Notes column)<textarea id="d_note" rows="2">${esc(row.note)}</textarea></label>
+        <div class="two"><label>Value for this row<select id="d_value">${['', 'VA', 'NVAN', 'NVA'].map((v) => `<option value="${v}" ${(row.value || '') === v ? 'selected' : ''}>${v || 'Task default (' + ((C.taskById(st, row.taskId) || {}).value || '—') + ')'}</option>`).join('')}</select></label>
+        <label>Excluded<select id="d_excl"><option value="">Not excluded</option>${st.exclusions.map((x) => `<option ${x === row.excl ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label></div>
+        <p class="muted">Tip: tap the 🎤 on your keyboard to dictate.</p>
+        <div class="row"><button class="btn primary" data-act="detailsSave" data-row="${row.id}">Save</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+    },
+    detailsSave: (el) => {
+      const row = S.rows.find((r) => r.id === el.dataset.row);
+      if (!row) return closeModal();
+      const before = C.clone(row);
+      row.desc = document.getElementById('d_desc').value.trim();
+      row.note = document.getElementById('d_note').value.trim();
+      row.value = document.getElementById('d_value').value || null;
+      row.excl = document.getElementById('d_excl').value;
+      rememberPhrase(row.desc);
+      C.log(S, 'row.details', { studyId: row.studyId, jobId: row.jobId, laneId: row.laneId, rowId: row.id, before, after: C.clone(row) });
+      save();
+      closeModal();
+      render();
+    },
+    talk: () => {
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      const laneId = ui.selLane[job.id];
+      const cur = C.openRow(S, job.id, laneId);
+      const spec = cur ? (cur.taskId ? { taskId: cur.taskId } : { label: cur.label }) : { label: 'Talking to IE' };
+      doStart(job, laneId, spec, 'talk', { allowSame: true, excl: st.talkReason, desc: 'Talking to IE' });
+      toast('Marked as talking to IE (excluded). Tap ↩ Back when they’re done.', 3500);
+    },
+    note: () => {
+      openModal(`<h2>General note</h2><p class="muted">Observations, crew quotes, ideas. Goes to the Notes_Log sheet with the time.</p>
+        <textarea id="n_text" rows="4" autofocus></textarea>
+        <div class="row"><button class="btn primary" data-act="noteSave">Save note</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+    },
+    noteSave: () => {
+      const job = getJob(view.jobId);
+      const text = document.getElementById('n_text').value.trim();
+      if (!text) return closeModal();
+      const n = { id: C.uid('n'), jobId: job.id, studyId: job.studyId, laneId: ui.selLane[job.id] || null, t: Date.now(), text };
+      S.notes.push(n);
+      C.log(S, 'note.add', { studyId: job.studyId, jobId: job.id, laneId: n.laneId, noteId: n.id, text });
+      save();
+      closeModal();
+      toast('Note saved.');
+    },
+    addWorker: () => {
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      if (job.lanes.length >= 5) return;
+      openModal(`<h2>Add a worker</h2><label>Role<select id="w_role">${st.roles.map((r) => `<option>${esc(r)}</option>`).join('')}</select></label>
+        <label>Name (optional)<input id="w_name" autocomplete="off"></label><label class="check"><input type="checkbox" id="w_ref">Reference only (not studied)</label>
+        <div class="row"><button class="btn primary" data-act="addWorkerGo">Add</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+    },
+    addWorkerGo: () => {
+      const job = getJob(view.jobId);
+      const lane = C.addLane(S, job, document.getElementById('w_role').value, document.getElementById('w_name').value.trim(), document.getElementById('w_ref').checked);
+      if (lane) ui.selLane[job.id] = lane.id;
+      save();
+      closeModal();
+      render();
+    },
+    laneMenu: (el, ev) => {
+      ev.stopPropagation();
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      const lane = job.lanes.find((l) => l.id === el.dataset.lane);
+      openModal(`<h2>${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''}</h2>
+        <div class="two"><label>Role<select id="lm_role">${Array.from(new Set(st.roles.concat([lane.role]))).map((r) => `<option ${r === lane.role ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select></label>
+        <label>Name (optional)<input id="lm_name" value="${esc(lane.name)}" autocomplete="off"></label></div>
+        <label class="check"><input type="checkbox" id="lm_ref" ${lane.ref ? 'checked' : ''}>Reference only (not studied)</label>
+        <div class="row"><button class="btn primary" data-act="laneSave" data-lane="${lane.id}">Save</button>
+        <button class="btn" data-act="laneStop" data-lane="${lane.id}">Stop timing this worker</button><button class="btn" data-act="closeModal">Cancel</button></div>
+        <p class="muted">Stop = the worker left the job. Tap any task later to start them again.</p>`);
+    },
+    laneSave: (el) => {
+      const job = getJob(view.jobId);
+      const lane = job.lanes.find((l) => l.id === el.dataset.lane);
+      const before = C.clone(lane);
+      lane.role = document.getElementById('lm_role').value;
+      lane.name = document.getElementById('lm_name').value.trim();
+      lane.ref = document.getElementById('lm_ref').checked;
+      C.log(S, 'lane.edit', { studyId: job.studyId, jobId: job.id, laneId: lane.id, before, after: C.clone(lane) });
+      save();
+      closeModal();
+      render();
+    },
+    laneStop: (el) => {
+      const job = getJob(view.jobId);
+      C.stopLane(S, job, el.dataset.lane);
+      save();
+      closeModal();
+      render();
+    },
+    wake: async () => {
+      if (ui.wakeLock) {
+        ui.wakeWanted = false;
+        try { await ui.wakeLock.release(); } catch (e) { /* ignore */ }
+        ui.wakeLock = null;
+        render();
+        return toast('Screen can sleep normally again.');
+      }
+      if (!('wakeLock' in navigator)) {
+        return toast('Keep-screen-on is not supported here. Set Auto-Lock to a longer time in Settings during studies.', 4500);
+      }
+      ui.wakeWanted = true;
+      await requestWake();
+      render();
+    },
+    endJob: () => {
+      const job = getJob(view.jobId);
+      if (!confirm('End ' + job.code + '? All running tasks stop now.')) return;
+      C.endJob(S, job);
+      ui.undo = null;
+      ui.exportJobIds = null;
+      save();
+      const m = C.jobMetrics(S, job);
+      go('home');
+      openModal(`<h2>${esc(job.code)} ended</h2>
+        <div class="stats"><div><b>${C.fmtDur(m.elapsedSec)}</b><small>elapsed (cycle) time</small></div><div><b>${(m.crewLaborSec / 3600).toFixed(2)} h</b><small>crew labor hrs</small></div>
+        <div><b>${(m.loggedSec / 3600).toFixed(2)} h</b><small>logged labor hrs</small></div><div><b>${m.dqPct}%</b><small>data quality</small></div></div>
+        <div class="vbar"><span class="v-va" style="width:${m.vaPct}%"></span><span class="v-nvan" style="width:${m.nvanPct}%"></span><span class="v-nva" style="width:${m.nvaPct}%"></span><span class="v-none" style="width:${m.noValuePct}%"></span></div>
+        <p class="muted">VA ${m.vaPct}% · NVAN ${m.nvanPct}% · NVA ${m.nvaPct}%${m.noValuePct ? ' · no value ' + m.noValuePct + '%' : ''} (non-excluded rows) · travel ${m.travelCaptured ? 'captured' : '<b>not captured</b>'}</p>
+        <p><b>Recommended:</b> save a backup now so nothing is lost if the phone has a problem.</p>
+        <div class="row"><button class="btn primary" data-act="saveBackup">Save backup</button><button class="btn" data-act="go" data-to="export">Export</button><button class="btn" data-act="closeModal">Later</button></div>`);
+    },
+    // ----- edit rows
+    editRow: (el) => {
+      const row = S.rows.find((r) => r.id === el.dataset.row);
+      const job = getJob(row.jobId);
+      openModal(rowEditorHtml(C.study(S, job.studyId), job, row, row.laneId, false));
+    },
+    addRow: (el) => {
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      const rows = C.laneRows(S, job.id, el.dataset.lane);
+      const last = rows[rows.length - 1];
+      const start = last && last.end ? last.end : baseTsForJob(job);
+      openModal(rowEditorHtml(st, job, { laneId: el.dataset.lane, start, end: start + 60000, label: '', desc: '', note: '', value: null, excl: '' }, el.dataset.lane, true));
+    },
+    saveRow: (el) => {
+      const job = getJob(view.jobId);
+      const v = (id) => document.getElementById(id).value;
+      const isNew = !el.dataset.row;
+      const row = isNew ? null : S.rows.find((r) => r.id === el.dataset.row);
+      const base = row ? row.start : baseTsForJob(job);
+      const start = parseClock(v('f_start'), base);
+      let end = v('f_end') ? parseClock(v('f_end'), base) : null;
+      if (start == null) return alert('Please enter a start time (hh:mm or hh:mm:ss).');
+      if (end != null && end < start) end += 86400000; // crossed midnight
+      if (end != null && end - start > 86400000) return alert('End must be after start.');
+      if (end == null && (isNew || job.status !== 'active')) return alert('Please enter an end time.');
+      const taskId = v('f_task') || null;
+      const label = v('f_label').trim();
+      if (!taskId && !label) return alert('Choose a task or type a label.');
+      const changes = { taskId, label, start, end, desc: v('f_desc').trim(), note: v('f_note').trim(), value: v('f_value') || null, excl: v('f_excl') };
+      rememberPhrase(changes.desc);
+      if (isNew) {
+        const nr = Object.assign(
+          { id: C.uid('r'), jobId: job.id, studyId: job.studyId, laneId: el.dataset.lane, method: 'added in edit', edited: 'added later', auto: [], deleted: null },
+          changes
+        );
+        S.rows.push(nr);
+        C.log(S, 'row.add', { studyId: job.studyId, jobId: job.id, laneId: nr.laneId, rowId: nr.id, after: C.clone(nr) });
+      } else {
+        C.editRow(S, row, changes, row.start !== start || row.end !== end ? 'time edited' : 'edited');
+      }
+      save();
+      closeModal();
+      render();
+    },
+    deleteRow: (el) => {
+      const row = S.rows.find((r) => r.id === el.dataset.row);
+      if (!row || !confirm('Delete this row? It stays in the raw event log.')) return;
+      if (row.end == null) {
+        const job = getJob(row.jobId);
+        const lane = job.lanes.find((l) => l.id === row.laneId);
+        if (lane) lane.stopped = true;
+      }
+      row.deleted = 'user';
+      C.log(S, 'row.delete', { studyId: row.studyId, jobId: row.jobId, laneId: row.laneId, rowId: row.id, before: C.clone(row) });
+      save();
+      closeModal();
+      render();
+    },
+    // ----- study setup
+    studyTab: (el) => go('study', { tab: el.dataset.tab }),
+    addCat: () => {
+      const st = C.study(S);
+      const name = prompt('Category name (e.g., 300 Premise)');
+      if (!name) return;
+      st.categories.push({ id: C.uid('c'), name: name.trim() });
+      markPackDirty(st);
+      save();
+      render();
+    },
+    catMove: (el) => {
+      const st = C.study(S);
+      const i = st.categories.findIndex((c) => c.id === el.dataset.id);
+      const j = i + +el.dataset.d;
+      if (j < 0 || j >= st.categories.length) return;
+      [st.categories[i], st.categories[j]] = [st.categories[j], st.categories[i]];
+      markPackDirty(st);
+      save();
+      render();
+    },
+    catDel: (el) => {
+      const st = C.study(S);
+      const used = st.tasks.filter((t) => t.catId === el.dataset.id);
+      if (used.length) return alert('Move or delete the tasks in this category first.');
+      st.categories = st.categories.filter((c) => c.id !== el.dataset.id);
+      markPackDirty(st);
+      save();
+      render();
+    },
+    catValue: (el) => {
+      const st = C.study(S);
+      st.tasks.filter((t) => t.catId === el.dataset.id).forEach((t) => (t.value = el.dataset.v));
+      markPackDirty(st);
+      save();
+      render();
+    },
+    addTask: (el) => {
+      const st = C.study(S);
+      const inp = document.getElementById('newTask_' + el.dataset.id);
+      const name = inp.value.trim();
+      if (!name) return;
+      if (st.tasks.some((t) => C.normLabel(t.name) === C.normLabel(name) && !t.hidden)) return alert('That task already exists.');
+      const t = { id: C.uid('t'), name, code: C.parseCode(name), catId: el.dataset.id, value: '', order: st.tasks.filter((x) => x.catId === el.dataset.id).length, hidden: false };
+      st.tasks.push(t);
+      markPackDirty(st);
+      C.log(S, 'task.add', { studyId: st.id, task: C.clone(t), where: 'builder' });
+      save();
+      render();
+    },
+    taskMove: (el) => {
+      const st = C.study(S);
+      const t = C.taskById(st, el.dataset.id);
+      const list = C.orderedTasks(st).filter((x) => x.catId === t.catId);
+      const i = list.indexOf(t);
+      const j = i + +el.dataset.d;
+      if (j < 0 || j >= list.length) return;
+      [list[i], list[j]] = [list[j], list[i]];
+      list.forEach((x, k) => (x.order = k));
+      markPackDirty(st);
+      save();
+      render();
+    },
+    taskHide: (el) => {
+      const st = C.study(S);
+      const t = C.taskById(st, el.dataset.id);
+      t.hidden = !t.hidden;
+      markPackDirty(st);
+      save();
+      render();
+    },
+    taskDel: (el) => {
+      const st = C.study(S);
+      if (C.liveRows(S).some((r) => r.taskId === el.dataset.id)) return alert('Rows use this task. Hide it instead, or move its rows in Labels & re-code.');
+      st.tasks = st.tasks.filter((t) => t.id !== el.dataset.id);
+      markPackDirty(st);
+      save();
+      render();
+    },
+    wbsPaste: () =>
+      openModal(`<h2>Paste a WBS</h2>
+        <p>In Excel, select the WBS block — the category names across the top and the task codes below each one — copy, and paste here. A list with <b>Category</b>, <b>Task</b> and optional <b>Value</b> columns also works.</p>
+        <textarea id="wbsText" rows="8" placeholder="100 SOD	200 Premise Prep	…&#10;101 Morning Meeting	201 Make Initial Contact	…"></textarea>
+        <label class="check"><input type="checkbox" id="wbsReplace">Replace the current list (old codes are hidden, never deleted)</label>
+        <div class="row"><button class="btn primary" data-act="wbsGo">Import</button><button class="btn" data-act="closeModal">Cancel</button></div>`),
+    wbsGo: () => {
+      const st = C.study(S);
+      const parsed = C.parseWbs(document.getElementById('wbsText').value);
+      const n = parsed.categories.reduce((a, c) => a + c.tasks.length, 0);
+      if (!n) return alert('No tasks found. Copy the category row and the codes under it.');
+      C.applyWbs(st, parsed, document.getElementById('wbsReplace').checked);
+      markPackDirty(st);
+      C.log(S, 'wbs.import', { studyId: st.id, categories: parsed.categories.length, tasks: n });
+      save();
+      closeModal();
+      render();
+      toast(`Imported ${n} tasks in ${parsed.categories.length} categories. Set default Values next.`, 4000);
+    },
+    recode: (el) => {
+      const st = C.study(S);
+      const taskId = document.getElementById('rc_' + el.dataset.i).value;
+      if (!taskId) return alert('Choose a task first.');
+      const n = C.recodeLabel(S, st, el.dataset.key, taskId);
+      save();
+      render();
+      toast(`Re-coded ${n} rows.`);
+    },
+    labelToTask: (el) => {
+      const st = C.study(S);
+      if (!st.categories.length) {
+        st.categories.push({ id: C.uid('c'), name: 'General' });
+      }
+      openModal(`<h2>New task from “${esc(el.dataset.label)}”</h2>
+        <label>Task name<input id="lt_name" value="${esc(el.dataset.label)}" autocomplete="off"></label>
+        <div class="two"><label>Category<select id="lt_cat">${st.categories.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select></label>
+        <label>Default value<select id="lt_val"><option value="">—</option>${C.VALUES.map((v) => `<option>${v}</option>`).join('')}</select></label></div>
+        <div class="row"><button class="btn primary" data-act="labelToTaskGo" data-key="${esc(el.dataset.key)}">Create and re-code</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+    },
+    labelToTaskGo: (el) => {
+      const st = C.study(S);
+      const name = document.getElementById('lt_name').value.trim();
+      if (!name) return;
+      const catId = document.getElementById('lt_cat').value;
+      const t = { id: C.uid('t'), name, code: C.parseCode(name), catId, value: document.getElementById('lt_val').value, order: st.tasks.filter((x) => x.catId === catId).length, hidden: false };
+      st.tasks.push(t);
+      C.log(S, 'task.add', { studyId: st.id, task: C.clone(t), where: 'from label' });
+      const n = C.recodeLabel(S, st, el.dataset.key, t.id);
+      markPackDirty(st);
+      save();
+      closeModal();
+      render();
+      toast(`Created “${name}” and re-coded ${n} rows.`);
+    },
+    recodeTask: () => {
+      const st = C.study(S);
+      const from = document.getElementById('rc_from').value;
+      const to = document.getElementById('rc_to').value;
+      if (!from || !to || from === to) return alert('Choose two different tasks.');
+      if (!confirm('Move every row from “' + C.taskById(st, from).name + '” to “' + C.taskById(st, to).name + '”?')) return;
+      const n = C.recodeTask(S, st, from, to);
+      save();
+      render();
+      toast(`Moved ${n} rows.`);
+    },
+    savePack: () => {
+      const st = C.study(S);
+      if (st.packDirty) {
+        st.packVersion++;
+        st.packDirty = false;
+      }
+      const pack = C.studyPack(st);
+      const name = `StudyPack_${clean(st.name)}_v${st.packVersion}_${C.ymd()}.json`;
+      C.log(S, 'pack.save', { studyId: st.id, packVersion: st.packVersion, file: name });
+      save();
+      saveBlob(new Blob([JSON.stringify(pack, null, 1)], { type: 'application/json' }), name).then((r) => {
+        if (r !== 'cancelled') toast('Study pack saved: ' + name, 3500);
+        render();
+      });
+    },
+    deleteStudy: () => {
+      const st = C.study(S);
+      const jobs = S.jobs.filter((j) => j.studyId === st.id);
+      if (!confirm(`Delete study “${st.name}”${jobs.length ? ' and its ' + jobs.length + ' jobs' : ''} from this phone?`)) return;
+      if (jobs.some((j) => !j.exportedAt) && !confirm('Some jobs are not exported. Delete anyway?')) return;
+      const ids = new Set(jobs.map((j) => j.id));
+      S.rows = S.rows.filter((r) => !ids.has(r.jobId));
+      S.notes = S.notes.filter((n) => !ids.has(n.jobId));
+      S.jobs = S.jobs.filter((j) => !ids.has(j.id));
+      S.studies = S.studies.filter((s) => s.id !== st.id);
+      S.activeStudyId = S.studies[0] ? S.studies[0].id : null;
+      C.log(S, 'study.delete', { name: st.name });
+      save();
+      go('home');
+    },
+    // ----- export
+    tidyAll: () => {
+      const st = C.study(S);
+      const n = C.tidyAll(S, st, ui.exportJobIds, false);
+      save();
+      render();
+      toast(`Applied ${n} fix${n === 1 ? '' : 'es'}.`);
+    },
+    fixOne: (el) => {
+      const issue = ui.lastIssues.find((i) => i.id === el.dataset.id);
+      if (!issue) return;
+      if (C.applyFix(S, issue)) {
+        save();
+        render();
+        toast('Fixed.');
+      }
+    },
+    doExport: () => {
+      const st = C.study(S);
+      const sel = ui.exportJobIds;
+      if (!sel.length) return;
+      const profile = st.profiles.find((p) => p.id === st.activeProfileId) || st.profiles[0];
+      const jobs = sel.map(getJob).filter(Boolean);
+      const counts = {};
+      jobs.forEach((j) => (counts[j.observer] = (counts[j.observer] || 0) + 1));
+      const observer = Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
+      const fn = C.exportFileName(S, st, observer);
+      let bytes;
+      try {
+        bytes = window.XLSXLite.build(C.buildWorkbookSheets(S, st, sel, profile));
+      } catch (e) {
+        return alert('Export failed: ' + e.message);
+      }
+      const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      saveBlob(blob, fn.name).then((res) => {
+        if (res === 'cancelled') return toast('Not saved.');
+        S.exportNames[fn.base] = fn.n;
+        jobs.forEach((j) => {
+          if (j.status === 'ended') j.exportedAt = Date.now();
+        });
+        C.log(S, 'export', { studyId: st.id, file: fn.name, jobIds: sel, profile: profile.name, how: res });
+        save();
+        ui.exportJobIds = null;
+        render();
+        toast('Saved ' + fn.name, 4000);
+      });
+    },
+    copyRows: (el) => {
+      const st = C.study(S);
+      const profile = st.profiles.find((p) => p.id === st.activeProfileId) || st.profiles[0];
+      const text = C.profileTsv(profile, C.exportRows(S, st, ui.exportJobIds), el.dataset.hdr === '1');
+      const fallback = () =>
+        openModal(`<h2>Copy these rows</h2><p class="muted">Select all and copy, then paste into Excel.</p><textarea rows="10" readonly>${esc(text)}</textarea><button class="btn" data-act="closeModal">Done</button>`);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => toast('Copied. Paste at the first empty row in Excel.'), fallback);
+      } else fallback();
+      C.log(S, 'copy', { studyId: st.id, jobIds: ui.exportJobIds, profile: profile.name });
+      save();
+    },
+    // ----- profile builder
+    profNew: () => {
+      const st = C.study(S);
+      const p = C.defaultProfile('New profile');
+      st.profiles.push(p);
+      ui.profileId = p.id;
+      markPackDirty(st);
+      save();
+      render();
+    },
+    profDup: () => {
+      const st = C.study(S);
+      const src = st.profiles.find((x) => x.id === ui.profileId);
+      const p = Object.assign(C.clone(src), { id: C.uid('p'), name: src.name + ' (copy)' });
+      st.profiles.push(p);
+      ui.profileId = p.id;
+      markPackDirty(st);
+      save();
+      render();
+    },
+    profDel: () => {
+      const st = C.study(S);
+      if (st.profiles.length < 2 || !confirm('Delete this profile?')) return;
+      st.profiles = st.profiles.filter((x) => x.id !== ui.profileId);
+      if (!st.profiles.some((x) => x.id === st.activeProfileId)) st.activeProfileId = st.profiles[0].id;
+      ui.profileId = st.activeProfileId;
+      markPackDirty(st);
+      save();
+      render();
+    },
+    profUse: () => {
+      const st = C.study(S);
+      st.activeProfileId = ui.profileId;
+      markPackDirty(st);
+      save();
+      render();
+      toast('Export will use this profile.');
+    },
+    colMove: (el) => {
+      const p = curProfile();
+      const i = +el.dataset.i;
+      const j = i + +el.dataset.d;
+      if (j < 0 || j >= p.cols.length) return;
+      [p.cols[i], p.cols[j]] = [p.cols[j], p.cols[i]];
+      markPackDirty(C.study(S));
+      save();
+      render();
+    },
+    colDel: (el) => {
+      const p = curProfile();
+      p.cols.splice(+el.dataset.i, 1);
+      markPackDirty(C.study(S));
+      save();
+      render();
+    },
+    colBlank: () => {
+      const p = curProfile();
+      p.cols.push({ field: 'blank', header: 'Blank' });
+      markPackDirty(C.study(S));
+      save();
+      render();
+    },
+    matchTemplate: () => {
+      const st = C.study(S);
+      const cols = C.matchHeaders(document.getElementById('matchText').value);
+      if (!cols.length) return alert('Paste a header row first.');
+      const p = { id: C.uid('p'), name: 'Matched ' + C.ymd(), sheetName: 'MTS_Paste', cols };
+      st.profiles.push(p);
+      ui.profileId = p.id;
+      markPackDirty(st);
+      save();
+      render();
+      const miss = cols.filter((c) => c.field === 'blank').map((c) => c.header);
+      alert(`Built a profile with ${cols.length} columns.` + (miss.length ? `\n\nThe app can’t fill these, so they’ll be blank: ${miss.join(', ')}` : '\n\nEvery column was recognized.'));
+    },
+    // ----- backup
+    saveBackup: () => {
+      const name = `TS_Backup_${C.ymd()}_${C.fmtClock(Date.now()).slice(0, 5).replace(':', '')}.json`;
+      const prev = S.lastBackupAt;
+      S.lastBackupAt = Date.now();
+      const blob = new Blob([JSON.stringify(C.backupObject(S))], { type: 'application/json' });
+      saveBlob(blob, name).then((r) => {
+        if (r === 'cancelled') {
+          S.lastBackupAt = prev;
+          return toast('Backup not saved.');
+        }
+        C.log(S, 'backup.save', { file: name });
+        save();
+        closeModal();
+        render();
+        toast('Backup saved: ' + name, 3500);
+      });
+    },
+    restore: (el) => {
+      const mode = el.dataset.mode;
+      pickFile('.json,application/json', (text) => {
+        let b;
+        try {
+          b = JSON.parse(text);
+        } catch (e) {
+          return alert('That file could not be read.');
+        }
+        if (mode === 'replace' && !confirm('Replace EVERYTHING on this phone with this backup?')) return;
+        try {
+          S = C.restoreBackup(S, b, mode);
+          C.log(S, 'backup.restore', { mode, saved: b.saved });
+          if (!S.activeStudyId && S.studies[0]) S.activeStudyId = S.studies[0].id;
+          save();
+          go('home');
+          toast('Backup restored (' + mode + ').');
+        } catch (e) {
+          alert(e.message);
+        }
+      });
+    },
+    wipe: () => {
+      if (!confirm('Delete ALL data on this phone?')) return;
+      if (!confirm('Last check: have you exported and backed up? This cannot be undone.')) return;
+      S = C.emptyState();
+      save();
+      go('home');
+    },
+  };
+
+  function curProfile() {
+    const st = C.study(S);
+    return st.profiles.find((x) => x.id === ui.profileId) || st.profiles[0];
+  }
+  function rememberPhrase(p) {
+    if (!p) return;
+    S.recentPhrases = [p].concat((S.recentPhrases || []).filter((x) => x !== p)).slice(0, 30);
+  }
+
+  async function requestWake() {
+    try {
+      ui.wakeLock = await navigator.wakeLock.request('screen');
+      ui.wakeLock.addEventListener('release', () => {
+        ui.wakeLock = null;
+      });
+      toast('Screen will stay on while the app is open.');
+    } catch (e) {
+      ui.wakeLock = null;
+      toast('Could not keep the screen on. Set Auto-Lock to a longer time during studies.', 4500);
+    }
+  }
+
+  // ----- change events (inputs, selects, checkboxes)
+  const CHG = {
+    pickStudy: (el) => {
+      S.activeStudyId = el.value;
+      ui.exportJobIds = null;
+      ui.profileId = null;
+      save();
+      render();
+    },
+    draftField: (el) => (ui.draftJob[el.dataset.f] = el.value),
+    draftRole: (el) => (ui.draftLanes[+el.dataset.i].role = el.value),
+    draftName: (el) => (ui.draftLanes[+el.dataset.i].name = el.value),
+    draftRef: (el) => (ui.draftLanes[+el.dataset.i].ref = el.checked),
+    jobField: (el) => {
+      const job = getJob(view.jobId);
+      const before = job[el.dataset.f];
+      job[el.dataset.f] = el.value.trim();
+      C.log(S, 'job.edit', { studyId: job.studyId, jobId: job.id, field: el.dataset.f, before, after: job[el.dataset.f] });
+      save();
+    },
+    catName: (el) => {
+      const st = C.study(S);
+      const c = C.catById(st, el.dataset.id);
+      c.name = el.value.trim() || c.name;
+      markPackDirty(st);
+      save();
+    },
+    taskName: (el) => {
+      const st = C.study(S);
+      const t = C.taskById(st, el.dataset.id);
+      const v = el.value.trim();
+      if (!v) return render();
+      C.log(S, 'task.rename', { studyId: st.id, taskId: t.id, before: t.name, after: v });
+      t.name = v;
+      t.code = C.parseCode(v);
+      markPackDirty(st);
+      save();
+    },
+    taskValue: (el) => {
+      const st = C.study(S);
+      C.taskById(st, el.dataset.id).value = el.value;
+      markPackDirty(st);
+      save();
+      render();
+    },
+    studyField: (el) => {
+      const st = C.study(S);
+      st[el.dataset.f] = el.value.trim();
+      markPackDirty(st);
+      save();
+      if (el.dataset.f === 'cycleStart') render();
+    },
+    studyList: (el) => {
+      const st = C.study(S);
+      st[el.dataset.f] = Array.from(new Set(el.value.split('\n').map((s) => s.trim()).filter(Boolean)));
+      if (el.dataset.f === 'roles' && !st.roles.length) st.roles = ['Worker'];
+      if (el.dataset.f === 'jobTypes' && !st.jobTypes.length) st.jobTypes = ['Standard'];
+      markPackDirty(st);
+      save();
+    },
+    tidy: (el) => {
+      const st = C.study(S);
+      const n = Number(el.value);
+      if (isFinite(n) && n >= 0) st.tidy[el.dataset.f] = n;
+      markPackDirty(st);
+      save();
+    },
+    expJob: (el) => {
+      const id = el.dataset.job;
+      ui.exportJobIds = el.checked ? Array.from(new Set(ui.exportJobIds.concat(id))) : ui.exportJobIds.filter((x) => x !== id);
+      render();
+    },
+    pickProfile: (el) => {
+      const st = C.study(S);
+      st.activeProfileId = el.value;
+      save();
+      render();
+    },
+    editProfile: (el) => {
+      ui.profileId = el.value;
+      render();
+    },
+    profField: (el) => {
+      const p = curProfile();
+      p[el.dataset.f] = el.value.trim() || p[el.dataset.f];
+      markPackDirty(C.study(S));
+      save();
+    },
+    colHeader: (el) => {
+      const p = curProfile();
+      p.cols[+el.dataset.i].header = el.value;
+      markPackDirty(C.study(S));
+      save();
+    },
+    fieldTick: (el) => {
+      const p = curProfile();
+      const k = el.dataset.f;
+      if (el.checked) p.cols.push({ field: k, header: CORE_HEADERS.get(k) || C.FIELD_MAP.get(k).label });
+      else p.cols = p.cols.filter((c) => c.field !== k);
+      markPackDirty(C.study(S));
+      save();
+      render();
+    },
+  };
+
+  // =====================================================================
+  // Wiring
+  // =====================================================================
+  document.addEventListener('click', (ev) => {
+    const el = ev.target.closest('[data-act]');
+    if (!el || el.disabled) return;
+    const fn = A[el.dataset.act];
+    if (!fn) return;
+    // the dark area around a pop-up: only a tap on the area itself closes it
+    if (el.dataset.act === 'modalBg') {
+      if (ev.target === el) closeModal();
+      return;
+    }
+    // a tap on a text box or list inside a worker card should not switch workers
+    if (el.dataset.act === 'selLane' && ev.target.closest('input,select,textarea,label')) return;
+    ev.preventDefault();
+    fn(el, ev);
+  });
+  document.addEventListener('change', (ev) => {
+    const el = ev.target.closest('[data-chg]');
+    if (el && CHG[el.dataset.chg]) CHG[el.dataset.chg](el, ev);
+  });
+  document.addEventListener('input', (ev) => {
+    const el = ev.target.closest('[data-chg="draftField"]');
+    if (el && ui.draftJob) ui.draftJob[el.dataset.f] = el.value;
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (ui.wakeWanted && !ui.wakeLock && 'wakeLock' in navigator) requestWake();
+      if (view.name === 'live') render();
+    }
+  });
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    ui.installEvt = e;
+    if (view.name === 'home') render();
+  });
+  setInterval(tick, 1000);
+
+  function registerSW() {
+    if (!('serviceWorker' in navigator)) return;
+    navigator.serviceWorker
+      .register('sw.js')
+      .then((reg) => {
+        const watch = (w) => {
+          if (!w) return;
+          w.addEventListener('statechange', () => {
+            if (w.state === 'installed' && navigator.serviceWorker.controller) {
+              ui.swWaiting = w;
+              render();
+            }
+          });
+        };
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          ui.swWaiting = reg.waiting;
+          render();
+        }
+        reg.addEventListener('updatefound', () => watch(reg.installing));
+      })
+      .catch(() => { /* offline first load or file:// */ });
+    let reloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloaded) return;
+      reloaded = true;
+      window.location.reload();
+    });
+  }
+
+  async function init() {
+    await Store.init();
+    const loaded = await Store.read();
+    if (loaded) S = Object.assign(C.emptyState(), loaded);
+    if (S.studies.length && !C.study(S)) S.activeStudyId = S.studies[0].id;
+    const active = S.jobs.find((j) => j.status === 'active');
+    view = active ? { name: 'live', jobId: active.id } : { name: 'home' };
+    render();
+    const unexp = S.jobs.filter((j) => j.status === 'ended' && !j.exportedAt).length;
+    if (unexp) toast(`${unexp} finished job${unexp > 1 ? 's' : ''} not exported yet.`, 3500);
+    registerSW();
+  }
+  init();
+})();

@@ -1,0 +1,10 @@
+# Time Study Field App — keep study data OUT of this public repository
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.zip
+*.json
+TS_*
+StudyPack_*
+TS_Backup_*

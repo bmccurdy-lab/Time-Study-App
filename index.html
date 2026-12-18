@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- Time Study Field App — index.html — v0.1.0 · 2026-12-16 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0F2A44">
+  <meta name="description" content="Offline time study stopwatch for one observer and up to five workers.">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Time Study">
+  <title>Time Study Field App</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app"><p style="padding:2rem;text-align:center">Loading…</p></div>
+  <div id="modal"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <noscript>This app needs JavaScript turned on.</noscript>
+  <script src="xlsx-lite.js"></script>
+  <script src="core.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 /*!
  * Time Study Field App — core.js
- * Version 0.1.0 · 2026-12-16 · Phase 0/1 build
+ * Version 0.2.0 · 2026-12-18 · Phase 2 build (field-ready)
  * The "brain" of the app with no screen code: data model, timing math,
  * NEXT prediction, cycle numbering, export check + auto-tidy, export builder.
  * Kept separate so it can be tested on a laptop without a phone.
@@ -8,8 +8,8 @@
 (function (root) {
   'use strict';
 
-  const APP_VERSION = '0.1.0';
-  const SCHEMA = 1;
+  const APP_VERSION = '0.2.0';
+  const SCHEMA = 2;
   const VALUES = ['VA', 'NVAN', 'NVA'];
   const DAY_MS = 86400000;
 
@@ -115,7 +115,67 @@
       cycleStart: 'auto',
       tidy: { tinySec: 3, gapFillSec: 120, longMin: 90 },
       nextJobNum: 1,
+      waitReasons: DEFAULT_LISTS.waitReasons.slice(),
+      outcomes: DEFAULT_LISTS.outcomes.slice(),
+      issueTags: DEFAULT_LISTS.issueTags.slice(),
+      conditions: DEFAULT_LISTS.conditions.slice(),
+      reminders: defaultReminders(),
     };
+  }
+
+  // ---------- Phase 2 lists and reminder rules (per study, travel in the study pack) ----------
+  const DEFAULT_LISTS = {
+    waitReasons: ['Third party', 'Material missing', 'Supervisor', 'Equipment', 'Dump truck', 'Customer', 'Other crew / welder', 'Locates', 'Job already done', 'Other'],
+    outcomes: ['Completed', 'Already done on arrival', "Couldn't complete", 'Partial', 'Pulled to emergency', 'Rescheduled'],
+    issueTags: ['No site check', 'Waited on 3rd party', 'Material missing', 'Shared gas/electric stand', 'Equipment', 'Customer not home', 'Locates missing', 'Paperwork / system'],
+    conditions: ['Rain', 'Snow', 'Heat', 'Cold', 'Frozen ground', 'Clay', 'Sand', 'Rock', 'Concrete / blacktop', 'Tight site'],
+  };
+  // when: jobStart | taskStart | taskEnd | waitOver | noTap | every
+  // ask:  checklist | photo | waitReason | confirm | backup
+  function defaultReminders() {
+    return [
+      { id: uid('m'), on: true, when: 'jobStart', ask: 'checklist', text: 'Job start: safety tailboard captured? Arrival photo? Crew roster right?' },
+      { id: uid('m'), on: true, when: 'waitOver', minutes: 5, ask: 'waitReason', text: 'What are they waiting on?' },
+      { id: uid('m'), on: true, when: 'noTap', minutes: 10, ask: 'confirm', text: 'No tap for a while. Still on the same task?' },
+      { id: uid('m'), on: true, when: 'every', minutes: 30, ask: 'backup', text: 'Auto-backup saved on the phone. Battery check.' },
+    ];
+  }
+  function upgradeStudy(st) {
+    if (!st) return st;
+    ['waitReasons', 'outcomes', 'issueTags', 'conditions'].forEach((k) => {
+      if (!Array.isArray(st[k]) || !st[k].length) st[k] = DEFAULT_LISTS[k].slice();
+    });
+    if (!Array.isArray(st.reminders)) st.reminders = defaultReminders();
+    if (!st.tidy) st.tidy = { tinySec: 3, gapFillSec: 120, longMin: 90 };
+    return st;
+  }
+  function upgradeJob(job) {
+    if (!job) return job;
+    if (job.outcome == null) job.outcome = '';
+    if (!Array.isArray(job.issues)) job.issues = [];
+    if (!Array.isArray(job.conditions)) job.conditions = [];
+    if (job.gps === undefined) job.gps = null;
+    if (!Array.isArray(job.pauses)) job.pauses = [];
+    if (job.paused === undefined) job.paused = null;
+    if (job.wrapDone === undefined) job.wrapDone = job.status === 'ended';
+    return job;
+  }
+  /** Bring data saved by an older version up to this version (never removes anything). */
+  function upgradeState(state) {
+    const base = emptyState();
+    Object.keys(base).forEach((k) => {
+      if (state[k] === undefined) state[k] = base[k];
+    });
+    state.settings = Object.assign({}, base.settings, state.settings || {});
+    state.studies.forEach(upgradeStudy);
+    state.jobs.forEach(upgradeJob);
+    state.rows.forEach((r) => {
+      if (!Array.isArray(r.reminders)) r.reminders = [];
+      if (r.waitReason === undefined) r.waitReason = '';
+    });
+    if ((state.schema || 1) < SCHEMA) state.migratedFrom = state.migratedFrom || 'v' + (state.appVersion || '0.1.0');
+    state.schema = SCHEMA;
+    return state;
   }
 
   function emptyState() {
@@ -132,6 +192,9 @@
       last: {}, // smart defaults carried between jobs
       recentPhrases: [],
       lastBackupAt: null,
+      media: [], // photo / video / voice records (the files themselves live in the phone database)
+      settings: { bigButtons: false, sound: true, photoMaxPx: 1600, clearDays: 30, autoSnapMin: 30 },
+      lastSnapshotAt: null,
     };
   }
 
@@ -228,6 +291,13 @@
       endedAt: null,
       exportedAt: null,
       packVersion: st.packVersion,
+      outcome: '',
+      issues: [],
+      conditions: [],
+      gps: null,
+      pauses: [],
+      paused: null,
+      wrapDone: false,
     };
     state.jobs.push(job);
     state.last = {
@@ -284,6 +354,8 @@
       edited: '',
       auto: [],
       deleted: null,
+      waitReason: '',
+      reminders: [],
     };
     state.rows.push(row);
     if (lane) lane.stopped = false;
@@ -338,7 +410,80 @@
     log(state, 'lane.stop', { studyId: job.studyId, jobId: job.id, laneId, rowId: r ? r.id : null });
   }
 
+  /** T6: start the same task for every other active worker at the same moment. */
+  function applyToCrew(state, job, rowId) {
+    const src = state.rows.find((r) => r.id === rowId);
+    if (!src || src.deleted) return [];
+    const made = [];
+    job.lanes.forEach((lane) => {
+      if (lane.id === src.laneId || lane.stopped) return;
+      if (job.paused) return;
+      const cur = openRow(state, job.id, lane.id);
+      if (cur && cur.taskId === src.taskId && normLabel(cur.label) === normLabel(src.label)) return; // already on it
+      // not started yet → starts at the same moment as the tapped worker; otherwise just after their current task began
+      const at = cur ? Math.max(src.start, cur.start + 1000) : src.start;
+      const res = startTask(state, job, lane.id, src.taskId ? { taskId: src.taskId } : { label: src.label }, 'crew', { at, allowSame: true, desc: src.desc });
+      if (res.row) made.push(res.row.id);
+    });
+    log(state, 'crew.apply', { studyId: job.studyId, jobId: job.id, laneId: src.laneId, rowId: src.id, rowIds: made });
+    return made;
+  }
+
+  /** T9: pause all timing (lunch, observer break) without fake rows. */
+  function pauseJob(state, job, reason) {
+    if (job.paused) return false;
+    const now = Date.now();
+    const resume = {};
+    job.lanes.forEach((lane) => {
+      const r = openRow(state, job.id, lane.id);
+      if (r) {
+        r.end = now;
+        resume[lane.id] = { taskId: r.taskId, label: r.label, desc: r.desc, excl: r.excl, waitReason: r.waitReason || '' };
+      }
+    });
+    job.paused = { start: now, reason: reason || 'Paused', resume };
+    log(state, 'job.pause', { studyId: job.studyId, jobId: job.id, reason: job.paused.reason });
+    return true;
+  }
+  function resumeJob(state, job, restart) {
+    if (!job.paused) return [];
+    const now = Date.now();
+    const p = job.paused;
+    job.pauses.push({ start: p.start, end: now, reason: p.reason });
+    job.paused = null;
+    const made = [];
+    if (restart !== false) {
+      Object.entries(p.resume || {}).forEach(([laneId, spec]) => {
+        const lane = job.lanes.find((l) => l.id === laneId);
+        if (!lane || lane.stopped) return;
+        const res = startTask(state, job, laneId, spec.taskId ? { taskId: spec.taskId } : { label: spec.label }, 'resume', { at: now, desc: spec.desc, excl: spec.excl });
+        if (res.row) {
+          res.row.waitReason = spec.waitReason || '';
+          made.push(res.row.id);
+        }
+      });
+    }
+    log(state, 'job.resume', { studyId: job.studyId, jobId: job.id, pausedSec: Math.round((now - p.start) / 1000), rowIds: made });
+    return made;
+  }
+  function inPause(job, a, b) {
+    return (job.pauses || []).some((p) => a >= p.start - 1000 && b <= p.end + 1000);
+  }
+
+  // ---------- media (M1 / M2) ----------
+  const MEDIA_WORD = { photo: 'Photo', video: 'Video', voice: 'Voice' };
+  function mediaName(job, kind, n) {
+    return job.code + '_' + (MEDIA_WORD[kind] || 'File') + pad2(n);
+  }
+  function nextMediaIndex(state, job, kind) {
+    return state.media.filter((m) => m.jobId === job.id && m.kind === kind).reduce((mx, m) => Math.max(mx, m.n || 0), 0) + 1;
+  }
+  function liveMedia(state, jobId) {
+    return (state.media || []).filter((m) => !m.deleted && (!jobId || m.jobId === jobId)).sort((a, b) => a.t - b.t);
+  }
+
   function endJob(state, job) {
+    if (job.paused) resumeJob(state, job, false);
     const now = Date.now();
     liveRows(state, job.id).forEach((r) => {
       if (r.end == null) r.end = now;
@@ -514,6 +659,7 @@
     let travel = 0;
     let wait = 0;
     let excl = 0;
+    const waitBy = {};
     const lanesWithRows = new Set();
     srows.forEach((r) => {
       const d = durSec(r, now);
@@ -525,8 +671,14 @@
       else byVal[rowValue(st, r) || ''] += d;
       const k = taskKind(st, r);
       if (k === 'travel') travel += d;
-      if (k === 'wait') wait += d;
+      if (k === 'wait') {
+        wait += d;
+        const wr = r.waitReason || '(no reason)';
+        waitBy[wr] = (waitBy[wr] || 0) + d;
+      }
     });
+    const media = liveMedia(state, job.id);
+    const pauseSec = (job.pauses || []).reduce((a, p) => a + Math.max(0, Math.round((p.end - p.start) / 1000)), 0);
     const elapsed = isFinite(first) ? Math.max(0, secOf(last) - secOf(first)) : 0;
     const crew = lanesWithRows.size;
     const crewLabor = Math.max(logged, elapsed * crew);
@@ -552,7 +704,12 @@
       travelSec: travel,
       travelCaptured: travel > 0,
       waitSec: wait,
+      waitBy,
       exclSec: excl,
+      photos: media.filter((m) => m.kind === 'photo').length,
+      videos: media.filter((m) => m.kind === 'video').length,
+      voices: media.filter((m) => m.kind === 'voice').length,
+      pauseSec,
       rows: rows.length,
       edited: rows.filter((r) => r.edited).length,
       auto: rows.filter((r) => r.auto && r.auto.length).length,
@@ -568,6 +725,10 @@
     let n = 0;
     const add = (o) => issues.push(Object.assign({ id: 'i' + n++ }, o));
     for (const job of jobs) {
+      if (job.status === 'ended' && !job.outcome) {
+        add({ jobId: job.id, laneId: null, rowIds: [], type: 'outcome', sev: 'warn', who: job.code,
+          text: 'No job outcome picked yet (Completed, Already done on arrival, …). Open the job to set it.' });
+      }
       // lunch windows from any worker in this job
       const lunches = liveRows(state, job.id).filter((r) => r.end != null && taskKind(st, r) === 'lunch');
       for (const lane of job.lanes) {
@@ -611,7 +772,7 @@
               text: `“${label}” ran ${fmtDur(d)} (over ${cfg.longMin} min). Check it was not left running.` });
           }
           const next = rows[i + 1];
-          if (next && r.end != null) {
+          if (next && r.end != null && !inPause(job, r.end, next.start)) {
             const gap = secOf(next.start) - secOf(r.end);
             if (gap < 0) {
               if (r.end > (next.end == null ? Infinity : next.end)) {
@@ -860,6 +1021,11 @@
     ['jobType', 'Job type', 1, 'text', (c) => c.job.jobType],
     ['crewSize', 'Crew size', 1, 'num', (c) => c.metrics.crew],
     ['area', 'Service center / area', 1, 'text', (c) => c.job.area],
+    ['jobOutcome', 'Job outcome', 1, 'text', (c) => c.job.outcome || ''],
+    ['issueTags', 'Issue tags', 1, 'text', (c) => (c.job.issues || []).join('; ')],
+    ['conditions', 'Conditions', 1, 'text', (c) => (c.job.conditions || []).join('; ')],
+    ['gpsLat', 'GPS latitude', 1, 'num', (c) => (c.job.gps ? c.job.gps.lat : null)],
+    ['gpsLon', 'GPS longitude', 1, 'num', (c) => (c.job.gps ? c.job.gps.lon : null)],
     ['laneId', 'Worker ID / lane', 2, 'text', (c) => (c.lane ? c.job.code + '-W' + c.lane.n : '')],
     ['role', 'Role', 2, 'text', (c) => (c.lane ? c.lane.role : '')],
     ['name', 'Name (optional)', 2, 'text', (c) => (c.lane ? c.lane.name : '')],
@@ -868,11 +1034,13 @@
     ['durSec', 'Duration (seconds)', 3, 'num', (c) => (c.row.end == null ? null : durSec(c.row))],
     ['sinceStart', 'Elapsed since job start', 3, 'dur', (c) => (c.metrics.first == null ? null : (secOf(c.row.start) - secOf(c.metrics.first)) / 86400)],
     ['cycle', 'Cycle #', 3, 'num', (c) => c.cycle || null],
+    ['waitReason', 'Wait reason', 3, 'text', (c) => c.row.waitReason || ''],
     ['rowId', 'Row ID', 4, 'text', (c) => c.row.id],
     ['edited', 'Edited flag', 4, 'text', (c) => c.row.edited || ''],
     ['auto', 'Auto (assisted change)', 4, 'text', (c) => (c.row.auto || []).join('; ')],
     ['method', 'Entry method', 4, 'text', (c) => c.row.method],
     ['origLabel', 'Original free-text label', 4, 'text', (c) => c.row.label || ''],
+    ['media', 'Media links', 4, 'text', (c) => mediaFor(c.state, c.row.id)],
     ['packVersion', 'Study pack version', 4, 'text', (c) => c.st.name + ' v' + (c.job.packVersion || c.st.packVersion)],
     ['appVersion', 'App version', 4, 'text', () => APP_VERSION],
   ].map(([key, label, g, type, get]) => ({ key, label, group: FIELD_GROUPS[g], type, get }));
@@ -903,7 +1071,18 @@
     durSec: ['duration (sec)', 'seconds'],
     cycle: ['cycle', 'cycle #'],
     rowId: ['row id'],
+    jobOutcome: ['job outcome', 'outcome'],
+    issueTags: ['issue tags', 'issues'],
+    conditions: ['conditions', 'weather'],
+    gpsLat: ['gps lat', 'latitude', 'lat'],
+    gpsLon: ['gps long', 'gps lon', 'longitude', 'long', 'lon'],
+    waitReason: ['wait reason'],
+    media: ['media', 'media links', 'photos'],
   };
+  function mediaFor(state, rowId) {
+    if (!state || !state.media) return '';
+    return state.media.filter((m) => !m.deleted && m.rowId === rowId).sort((a, b) => a.t - b.t).map((m) => m.name).join('; ');
+  }
 
   /** "Match my template": map a pasted header row onto app fields. */
   function matchHeaders(text) {
@@ -926,7 +1105,7 @@
       job.lanes.forEach((lane) => {
         laneRows(state, job.id, lane.id).forEach((row) => {
           const task = taskById(st, row.taskId);
-          out.push({ st, job, lane, row, task, cat: task ? catById(st, task.catId) : null, metrics, cycle: cyc.map.get(row.id) || null });
+          out.push({ state, st, job, lane, row, task, cat: task ? catById(st, task.catId) : null, metrics, cycle: cyc.map.get(row.id) || null });
         });
       });
     });
@@ -962,6 +1141,8 @@
         ['Unlogged gap hrs', 'num2'], ['VA % (non-excluded)', 'num'], ['NVAN %', 'num'], ['NVA %', 'num'], ['No value %', 'num'],
         ['Travel hrs', 'num2'], ['Travel captured?', 'text'], ['Wait hrs', 'num2'], ['Excluded hrs', 'num2'], ['Cycles (max per worker)', 'num'],
         ['Rows', 'num'], ['Edited rows', 'num'], ['Auto-tidied rows', 'num'], ['Data-quality %', 'num'], ['Status', 'text'], ['Study pack', 'text'],
+        ['Job outcome', 'text'], ['Issue tags', 'text'], ['Conditions', 'text'], ['Wait hrs by reason', 'text'], ['Paused hrs', 'num2'],
+        ['Photos', 'num'], ['Videos', 'num'], ['Voice notes', 'num'], ['GPS latitude', 'num'], ['GPS longitude', 'num'],
       ].map(([header, type]) => ({ header, type })),
       rows: jobs.map((job) => {
         const m = jobMetrics(state, job);
@@ -974,6 +1155,9 @@
           excelTime(m.first), excelTime(m.last), r2(H(m.elapsedSec)), r2(H(m.loggedSec)), r2(H(m.crewLaborSec)), r2(H(m.unloggedSec)),
           m.vaPct, m.nvanPct, m.nvaPct, m.noValuePct, r2(H(m.travelSec)), m.travelCaptured ? 'Yes' : 'No — check', r2(H(m.waitSec)), r2(H(m.exclSec)),
           maxCyc || null, m.rows, m.edited, m.auto, m.dqPct, job.status, st.name + ' v' + (job.packVersion || st.packVersion),
+          job.outcome || '', (job.issues || []).join('; '), (job.conditions || []).join('; '),
+          Object.entries(m.waitBy).map(([k, v]) => k + ' ' + r2(H(v))).join('; '), r2(H(m.pauseSec)),
+          m.photos, m.videos, m.voices, job.gps ? job.gps.lat : null, job.gps ? job.gps.lon : null,
         ];
       }),
     });
@@ -985,12 +1169,33 @@
         ['Line # (same row in ' + (profile.sheetName || 'MTS_Paste') + ')', 'num'], ['Row ID', 'text'], ['Job ID', 'text'], ['Worker ID', 'text'],
         ['Role', 'text'], ['Name', 'text'], ['Reference only', 'text'], ['WO #', 'text'], ['Op', 'text'], ['Cycle #', 'num'], ['Entry method', 'text'],
         ['Edited', 'text'], ['Auto (assisted change)', 'text'], ['Original label', 'text'], ['Duration (s)', 'num'], ['Study pack version', 'text'], ['App version', 'text'],
+        ['Wait reason', 'text'], ['Media links', 'text'], ['Reminder responses', 'text'],
       ].map(([header, type]) => ({ header, type })),
       rows: ctxs.map((c, i) => [
         i + 1, c.row.id, c.job.date + '_' + c.job.code, c.job.code + '-W' + c.lane.n, c.lane.role, c.lane.name, c.lane.ref ? 'Yes' : '',
         c.job.wo, c.job.op, c.cycle, c.row.method, c.row.edited, (c.row.auto || []).join('; '), c.row.label, c.row.end == null ? null : durSec(c.row),
         st.name + ' v' + (c.job.packVersion || st.packVersion), APP_VERSION,
+        c.row.waitReason || '', mediaFor(state, c.row.id), (c.row.reminders || []).map((x) => x.text + ': ' + x.resp).join('; '),
       ]),
+    });
+
+    // Media_Index — one row per photo / video / voice note
+    const jobSet0 = new Set(jobIds);
+    sheets.push({
+      name: 'Media_Index',
+      columns: [['Index name', 'text'], ['File name', 'text'], ['Kind', 'text'], ['Job ID', 'text'], ['Date', 'date'], ['Time', 'time'],
+        ['Worker', 'text'], ['Task', 'text'], ['Row ID', 'text'], ['Line # in ' + (profile.sheetName || 'MTS_Paste'), 'num'], ['Caption', 'text'], ['Size (KB)', 'num']].map(([header, type]) => ({ header, type })),
+      rows: liveMedia(state)
+        .filter((m) => jobSet0.has(m.jobId))
+        .map((m) => {
+          const job = state.jobs.find((j) => j.id === m.jobId);
+          const lane = job && job.lanes.find((l) => l.id === m.laneId);
+          const row = state.rows.find((r) => r.id === m.rowId);
+          const line = ctxs.findIndex((c) => c.row.id === m.rowId);
+          return [m.name, m.file, m.kind, job ? job.date + '_' + job.code : '', excelDateFromYmd(ymd(m.t)), excelTime(m.t),
+            lane ? lane.role + (lane.name ? ' - ' + lane.name : '') : '', row ? rowLabel(st, row) : (m.purpose || ''), m.rowId || '', line >= 0 ? line + 1 : null,
+            m.caption || '', Math.round((m.size || 0) / 1024)];
+        }),
     });
 
     // Notes_Log
@@ -1058,6 +1263,7 @@
         ['Columns with no matching app field (left blank)', unmatched.join(', ') || 'None'],
         ['Row_Extras', 'Line # matches the same row number in the main sheet'],
         ['Raw_Event_Log', 'Every tap, edit, undo and auto-tidy, untouched'],
+        ['Media_Index', 'Photos / videos / voice notes. The files are in the matching _media.zip'],
       ],
     });
     return sheets;
@@ -1092,13 +1298,15 @@
 
   // ---------- study pack (W7) and backup (P4) ----------
   function studyPack(st) {
-    const { id, name, packVersion, categories, tasks, observers, roles, exclusions, talkReason, refReason, jobTypes, profiles, activeProfileId, cycleStart, tidy } = st;
+    const { id, name, packVersion, categories, tasks, observers, roles, exclusions, talkReason, refReason, jobTypes, profiles, activeProfileId, cycleStart, tidy,
+      waitReasons, outcomes, issueTags, conditions, reminders } = st;
     return {
       kind: 'time-study-pack',
-      packFormat: 1,
+      packFormat: 2,
       appVersion: APP_VERSION,
       saved: ymd() + ' ' + fmtClock(Date.now()),
-      study: clone({ id, name, packVersion, categories, tasks, observers, roles, exclusions, talkReason, refReason, jobTypes, profiles, activeProfileId, cycleStart, tidy }),
+      study: clone({ id, name, packVersion, categories, tasks, observers, roles, exclusions, talkReason, refReason, jobTypes, profiles, activeProfileId, cycleStart, tidy,
+        waitReasons, outcomes, issueTags, conditions, reminders }),
     };
   }
 
@@ -1110,6 +1318,7 @@
       // keep codes that rows still use (hide them instead of deleting)
       const keep = existing.tasks.filter((t) => !incoming.tasks.some((x) => x.id === t.id)).map((t) => Object.assign(t, { hidden: true }));
       Object.assign(existing, incoming, { tasks: incoming.tasks.concat(keep), nextJobNum: existing.nextJobNum });
+      upgradeStudy(existing);
       log(state, 'pack.import', { studyId: existing.id, mode: 'update', packVersion: incoming.packVersion });
       return existing;
     }
@@ -1119,6 +1328,7 @@
       st.name = incoming.name + ' (copy)';
     }
     st.nextJobNum = 1;
+    upgradeStudy(st);
     state.studies.push(st);
     log(state, 'pack.import', { studyId: st.id, mode: existing ? 'copy' : 'new', packVersion: incoming.packVersion });
     return st;
@@ -1131,7 +1341,7 @@
   function restoreBackup(state, backup, mode) {
     if (!backup || backup.kind !== 'time-study-backup' || !backup.state) throw new Error('This file is not a Time Study backup.');
     const b = backup.state;
-    if (mode === 'replace') return Object.assign(emptyState(), clone(b));
+    if (mode === 'replace') return upgradeState(Object.assign(emptyState(), clone(b)));
     // merge: add anything this phone does not already have (by ID)
     const mergeArr = (key) => {
       const have = new Set(state[key].map((x) => x.id));
@@ -1139,13 +1349,14 @@
         if (!have.has(x.id)) state[key].push(clone(x));
       });
     };
-    ['studies', 'jobs', 'rows', 'notes'].forEach(mergeArr);
+    if (!b.media) b.media = [];
+    ['studies', 'jobs', 'rows', 'notes', 'media'].forEach(mergeArr);
     const seen = new Set(state.log.map((e) => e.t + '|' + e.type + '|' + (e.rowId || '')));
     b.log.forEach((e) => {
       if (!seen.has(e.t + '|' + e.type + '|' + (e.rowId || ''))) state.log.push(clone(e));
     });
     state.log.sort((x, y) => x.t - y.t);
-    return state;
+    return upgradeState(state);
   }
 
   const api = {
@@ -1156,6 +1367,8 @@
     checkJobs, applyFix, tidyAll, labelSummary, recodeLabel, recodeTask, parseWbs, applyWbs,
     FIELDS, FIELD_GROUPS, FIELD_MAP, matchHeaders, exportRows, buildProfileSheet, buildWorkbookSheets, profileTsv, exportFileName,
     studyPack, importPack, backupObject, restoreBackup,
+    DEFAULT_LISTS, defaultReminders, upgradeStudy, upgradeJob, upgradeState, applyToCrew, pauseJob, resumeJob, inPause,
+    mediaName, nextMediaIndex, liveMedia, mediaFor,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TSCore = api;

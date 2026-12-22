@@ -1,6 +1,9 @@
 /*!
  * Time Study Field App — app.js
- * Version 0.1.0 · 2026-12-16 · Phase 0/1 build
+ * Version 0.2.0 · 2026-12-18 · Phase 2 build (field-ready)
+ * New in 0.2: photos / video / voice, reminders, job wrap-up (outcome, issues, conditions),
+ * apply-to-crew, pause / resume, GPS, pocket lock, big-button mode, on-phone auto-backups,
+ * media zip export, copy-from-v0.1. v0.1 data is never changed (separate storage).
  * Screens and buttons. All the timing/export logic lives in core.js.
  * Data never leaves the phone except when YOU export, share or back up.
  */
@@ -8,7 +11,10 @@
   'use strict';
   const C = window.TSCore;
   const VERSION = C.APP_VERSION;
-  const LS_KEY = 'tsfa.state.v1';
+  const LS_KEY = 'tsfa2.state';
+  const DB_NAME = 'time-study-field-app-v2';
+  const V1_LS_KEY = 'tsfa.state.v1';
+  const V1_DB_NAME = 'time-study-field-app';
   const $app = document.getElementById('app');
   const $modal = document.getElementById('modal');
   const $toast = document.getElementById('toast');
@@ -18,6 +24,7 @@
   const ui = {
     selLane: {}, padCat: 'all', undo: null, wakeWanted: false, wakeLock: null,
     exportJobIds: null, installEvt: null, profileId: null, lastIssues: [], swWaiting: null,
+    reminderQueue: [], snoozed: [], fired: {}, legacy: null, locked: false, mediaZip: null, audio: null, rec: null,
   };
   let modelCache = null;
 
@@ -36,8 +43,12 @@
     async init() {
       try {
         this.db = await new Promise((res, rej) => {
-          const r = indexedDB.open('time-study-field-app', 1);
-          r.onupgradeneeded = () => r.result.createObjectStore('kv');
+          const r = indexedDB.open(DB_NAME, 1);
+          r.onupgradeneeded = () => {
+            r.result.createObjectStore('kv');
+            r.result.createObjectStore('blobs');
+            r.result.createObjectStore('snaps');
+          };
           r.onsuccess = () => res(r.result);
           r.onerror = () => rej(r.error);
         });
@@ -89,7 +100,72 @@
       this.busy = false;
       setSaveState('saved');
     },
+    // generic helpers for the media and snapshot stores
+    tx(store, mode, fn) {
+      return new Promise((res, rej) => {
+        if (!this.db) return rej(new Error('Phone database not available'));
+        const t = this.db.transaction(store, mode);
+        const os = t.objectStore(store);
+        let out;
+        const q = fn(os);
+        if (q) q.onsuccess = () => (out = q.result);
+        t.oncomplete = () => res(out);
+        t.onerror = () => rej(t.error);
+        t.onabort = () => rej(t.error || new Error('aborted'));
+      });
+    },
+    putBlob(id, blob) { return this.tx('blobs', 'readwrite', (os) => os.put(blob, id)); },
+    getBlob(id) { return this.tx('blobs', 'readonly', (os) => os.get(id)); },
+    delBlob(id) { return this.tx('blobs', 'readwrite', (os) => os.delete(id)); },
+    clearBlobs() { return this.tx('blobs', 'readwrite', (os) => os.clear()); },
+    putSnap(key, json) { return this.tx('snaps', 'readwrite', (os) => os.put(json, key)); },
+    getSnap(key) { return this.tx('snaps', 'readonly', (os) => os.get(key)); },
+    snapKeys() { return this.tx('snaps', 'readonly', (os) => os.getAllKeys()); },
+    delSnap(key) { return this.tx('snaps', 'readwrite', (os) => os.delete(key)); },
   };
+
+  /** Read (never change) data saved by v0.1 on this phone. */
+  async function readLegacy() {
+    let a = null;
+    let b = null;
+    try {
+      const raw = localStorage.getItem(V1_LS_KEY);
+      if (raw) a = JSON.parse(raw);
+    } catch (e) { /* ignore */ }
+    try {
+      b = await new Promise((res) => {
+        let created = false;
+        const r = indexedDB.open(V1_DB_NAME);
+        r.onupgradeneeded = (e) => {
+          created = true; // did not exist: cancel so we never create an empty v0.1 database
+          try { e.target.transaction.abort(); } catch (x) { /* ignore */ }
+        };
+        r.onerror = () => res(null);
+        r.onsuccess = () => {
+          const db = r.result;
+          if (created || !db.objectStoreNames.contains('kv')) { db.close(); return res(null); }
+          const q = db.transaction('kv', 'readonly').objectStore('kv').get('state');
+          q.onsuccess = () => { db.close(); try { res(q.result ? JSON.parse(q.result) : null); } catch (x) { res(null); } };
+          q.onerror = () => { db.close(); res(null); };
+        };
+      });
+    } catch (e) { b = null; }
+    const pick = a && b ? ((a.seq || 0) >= (b.seq || 0) ? a : b) : a || b;
+    return pick && pick.studies && pick.studies.length ? pick : null;
+  }
+
+  /** On-phone auto-backup (keeps the last 6). Protects against mistakes, not a lost phone. */
+  async function snapshot(why) {
+    if (!Store.db) return;
+    try {
+      const key = C.ymd() + ' ' + C.fmtClock(Date.now()) + ' · ' + (why || 'auto');
+      await Store.putSnap(key, JSON.stringify(S));
+      const keys = (await Store.snapKeys()).sort();
+      while (keys.length > 6) await Store.delSnap(keys.shift());
+      S.lastSnapshotAt = Date.now();
+      save();
+    } catch (e) { /* ignore */ }
+  }
 
   function save() {
     S.seq = (S.seq || 0) + 1;
@@ -242,6 +318,324 @@
   }
 
   // =====================================================================
+  // Phase 2 helpers: media, reminders, sound, chips
+  // =====================================================================
+  function laneName(job, laneId) {
+    const l = job && job.lanes.find((x) => x.id === laneId);
+    return l ? l.role + (l.name ? ' · ' + l.name : '') : '';
+  }
+  function currentRowFor(job, laneId) {
+    return C.openRow(S, job.id, laneId) || C.laneRows(S, job.id, laneId).slice(-1)[0] || null;
+  }
+  function extOf(name, mime, def) {
+    const m = /\.([A-Za-z0-9]{2,5})$/.exec(String(name || ''));
+    if (m) return m[1].toLowerCase();
+    if (/jpeg|jpg/.test(mime)) return 'jpg';
+    if (/png/.test(mime)) return 'png';
+    if (/quicktime/.test(mime)) return 'mov';
+    if (/mp4/.test(mime)) return 'mp4';
+    if (/webm/.test(mime)) return 'webm';
+    return def;
+  }
+  function shrinkPhoto(file, maxPx) {
+    return new Promise((res, rej) => {
+      if (!maxPx) return res(file);
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
+        const k = Math.min(1, maxPx / Math.max(w, h));
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(w * k));
+        c.height = Math.max(1, Math.round(h * k));
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        URL.revokeObjectURL(url);
+        c.toBlob((b) => (b ? res(b) : rej(new Error('could not shrink'))), 'image/jpeg', 0.82);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        rej(new Error('could not read image'));
+      };
+      img.src = url;
+    });
+  }
+  /** Photo / video from the camera (must be called straight from a tap). */
+  function captureFile(kind, ctx, fromGallery) {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = kind === 'photo' ? 'image/*' : 'video/*';
+    if (!fromGallery) inp.setAttribute('capture', 'environment');
+    inp.style.display = 'none';
+    document.body.appendChild(inp);
+    inp.onchange = async () => {
+      const f = inp.files && inp.files[0];
+      inp.remove();
+      if (!f) return;
+      let blob = f;
+      let ext = extOf(f.name, f.type, kind === 'photo' ? 'jpg' : 'mp4');
+      if (kind === 'photo') {
+        try {
+          blob = await shrinkPhoto(f, Number(S.settings.photoMaxPx) || 0);
+          if (blob !== f) ext = 'jpg';
+        } catch (e) {
+          blob = f;
+        }
+      }
+      await addMedia(kind, blob, ext, ctx);
+    };
+    inp.click();
+  }
+  async function addMedia(kind, blob, ext, ctx) {
+    const job = getJob(ctx.jobId);
+    if (!job) return;
+    const st = C.study(S, job.studyId);
+    const row = ctx.rowId ? S.rows.find((r) => r.id === ctx.rowId) : ctx.laneId ? currentRowFor(job, ctx.laneId) : null;
+    const n = C.nextMediaIndex(S, job, kind);
+    const name = C.mediaName(job, kind, n);
+    const m = {
+      id: C.uid('f'), jobId: job.id, studyId: job.studyId, laneId: row ? row.laneId : ctx.laneId || null, rowId: row ? row.id : null,
+      kind, n, name, file: name + '.' + ext, mime: blob.type || '', size: blob.size, t: Date.now(), caption: ctx.caption || '', purpose: ctx.purpose || '', deleted: null,
+    };
+    try {
+      await Store.putBlob(m.id, blob);
+    } catch (e) {
+      return alert('Could not save the ' + kind + ' on the phone. Storage may be full — export and clear old jobs.');
+    }
+    S.media.push(m);
+    C.log(S, 'media.add', { studyId: job.studyId, jobId: job.id, laneId: m.laneId, rowId: m.rowId, name: m.name, kind, size: m.size, purpose: m.purpose });
+    if (ctx.reminder) answerReminder(ctx.reminder, kind + ' ' + m.name);
+    save();
+    render();
+    toast('Saved ' + m.name + (row ? ' → ' + laneName(job, row.laneId) + ' · ' + C.rowLabel(st, row) : ''), 3500);
+    if (kind === 'video' && blob.size > 60 * 1048576) setTimeout(() => toast('That video is large (' + bytesText(blob.size) + '). Short clips keep the phone fast.', 4500), 3600);
+  }
+  /** Voice note with the phone microphone (MediaRecorder). */
+  async function startVoice(ctx) {
+    if (ui.rec) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      return alert('Voice recording is not supported here. Tip: use Note and the 🎤 on your keyboard to dictate instead.');
+    }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      return alert('The app was not allowed to use the microphone. Allow it in the phone settings, or dictate a Note instead.');
+    }
+    const types = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/aac'];
+    const mime = types.find((t) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) || '';
+    let rec;
+    try {
+      rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    } catch (e) {
+      stream.getTracks().forEach((t) => t.stop());
+      return alert('Could not start recording on this phone.');
+    }
+    const chunks = [];
+    rec.ondataavailable = (e) => e.data && e.data.size && chunks.push(e.data);
+    rec.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop());
+      const type = rec.mimeType || mime || 'audio/webm';
+      const blob = new Blob(chunks, { type });
+      const cancelled = ui.rec && ui.rec.cancel;
+      ui.rec = null;
+      closeModal();
+      if (cancelled) return toast('Recording discarded.');
+      if (!blob.size) return toast('Nothing was recorded.');
+      await addMedia('voice', blob, /mp4|aac/.test(type) ? 'm4a' : 'webm', ctx);
+    };
+    rec.start(1000);
+    const max = ctx.max || 120;
+    ui.rec = { rec, start: Date.now(), max, cancel: false };
+    C.log(S, 'voice.start', { jobId: ctx.jobId, laneId: ctx.laneId || null, purpose: ctx.purpose || '' });
+    openModal(`<h2>🎤 Recording <span class="rec-dot"></span> <span data-since="${ui.rec.start}">0:00</span></h2>
+      <p class="muted">${esc(ctx.purpose || 'Voice note')} · stops by itself after ${max} s. Timing keeps running.</p>
+      <div class="row"><button class="btn primary big" data-act="voiceStop">■ Stop and save</button><button class="btn" data-act="voiceCancel">Discard</button></div>`);
+  }
+
+  // ----- sound + vibration for reminders -----
+  function unlockAudio() {
+    if (ui.audio || !S.settings.sound) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) ui.audio = new AC();
+    } catch (e) { /* ignore */ }
+  }
+  function alertBeep() {
+    if (S.settings.sound && ui.audio) {
+      try {
+        const ctx = ui.audio;
+        if (ctx.state === 'suspended') ctx.resume();
+        [0, 0.22].forEach((d) => {
+          const o = ctx.createOscillator();
+          const g = ctx.createGain();
+          o.frequency.value = 880;
+          g.gain.setValueAtTime(0.0001, ctx.currentTime + d);
+          g.gain.exponentialRampToValueAtTime(0.35, ctx.currentTime + d + 0.02);
+          g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + d + 0.18);
+          o.connect(g);
+          g.connect(ctx.destination);
+          o.start(ctx.currentTime + d);
+          o.stop(ctx.currentTime + d + 0.2);
+        });
+      } catch (e) { /* ignore */ }
+    }
+    try { if (navigator.vibrate) navigator.vibrate([150, 80, 150]); } catch (e) { /* ignore */ }
+  }
+
+  // ----- reminders (Section 9) -----
+  const WHEN = { jobStart: 'Job starts', taskStart: 'A task starts', taskEnd: 'A task ends', waitOver: 'A wait runs past', noTap: 'No tap on a worker for', every: 'Every' };
+  const ASK = { checklist: 'Checklist + photo', photo: 'Ask for a photo', waitReason: 'Ask the wait reason', confirm: 'Still on the same task?', backup: 'Auto-backup + battery check' };
+  function ruleById(st, id) {
+    return (st.reminders || []).find((r) => r.id === id) || null;
+  }
+  function queueReminder(rule, job, laneId, rowId, key) {
+    const k = key || rule.id + '|' + (rowId || job.id);
+    if (ui.fired[k]) return;
+    ui.fired[k] = Date.now();
+    const row = rowId ? S.rows.find((r) => r.id === rowId) : null;
+    if (row && (row.reminders || []).some((x) => x.rule === rule.id) && rule.when !== 'noTap') return; // answered before a reload
+    ui.reminderQueue.push({ key: k, ruleId: rule.id, jobId: job.id, laneId, rowId, at: Date.now() });
+    C.log(S, 'reminder.show', { studyId: job.studyId, jobId: job.id, laneId, rowId, text: rule.text });
+    alertBeep();
+    if (!ui.locked && view.name === 'live') render();
+  }
+  function rulesFor(st, when) {
+    return (st.reminders || []).filter((r) => r.on && r.when === when);
+  }
+  function onTaskStarted(job, row, prev) {
+    const st = C.study(S, job.studyId);
+    // one prompt per rule per job within 2 minutes, so a whole crew changing task together asks only once
+    const once = (r) => {
+      const k = r.id + '|' + job.id;
+      ui.ruleLast = ui.ruleLast || {};
+      if (ui.ruleLast[k] && Date.now() - ui.ruleLast[k] < 120000) return false;
+      ui.ruleLast[k] = Date.now();
+      return true;
+    };
+    rulesFor(st, 'taskStart').forEach((r) => r.taskId && r.taskId === row.taskId && once(r) && queueReminder(r, job, row.laneId, row.id));
+    if (prev) rulesFor(st, 'taskEnd').forEach((r) => r.taskId && r.taskId === prev.taskId && once(r) && queueReminder(r, job, row.laneId, row.id, r.id + '|' + prev.id));
+  }
+  let lastEvery = Date.now();
+  function checkReminders() {
+    const now = Date.now();
+    // snoozed items come back
+    ui.snoozed = ui.snoozed.filter((s) => {
+      if (s.until > now) return true;
+      ui.reminderQueue.push(s.item);
+      alertBeep();
+      if (!ui.locked && view.name === 'live') render();
+      return false;
+    });
+    const active = S.jobs.filter((j) => j.status === 'active' && !j.paused);
+    if (!active.length) return;
+    active.forEach((job) => {
+      const st = C.study(S, job.studyId);
+      if (!st) return;
+      job.lanes.forEach((lane) => {
+        const r = C.openRow(S, job.id, lane.id);
+        if (!r) return;
+        const sec = (now - r.start) / 1000;
+        rulesFor(st, 'waitOver').forEach((rule) => {
+          const match = rule.taskId ? r.taskId === rule.taskId : C.taskKind(st, r) === 'wait';
+          if (match && !r.waitReason && sec >= (rule.minutes || 5) * 60) queueReminder(rule, job, lane.id, r.id);
+        });
+        rulesFor(st, 'noTap').forEach((rule) => {
+          const step = (rule.minutes || 10) * 60;
+          if (sec >= step && !lane.ref) queueReminder(rule, job, lane.id, r.id, rule.id + '|' + r.id + '|' + Math.floor(sec / step));
+        });
+      });
+    });
+    const every = rulesFor(C.study(S, active[0].studyId) || {}, 'every')[0];
+    if (every && now - lastEvery >= (every.minutes || 30) * 60000) {
+      lastEvery = now;
+      snapshot('every ' + (every.minutes || 30) + ' min').then(() => toast('Auto-backup saved on this phone.'));
+      if (navigator.getBattery) {
+        navigator.getBattery().then((b) => {
+          if (b && b.level <= 0.2 && !b.charging) {
+            alertBeep();
+            toast('Battery at ' + Math.round(b.level * 100) + '%. Save a backup file and plug in if you can.', 6000);
+          }
+        }).catch(() => {});
+      }
+    }
+  }
+  function answerReminder(item, resp) {
+    ui.reminderQueue = ui.reminderQueue.filter((q) => q !== item && q.key !== item.key);
+    const job = getJob(item.jobId);
+    const st = job && C.study(S, job.studyId);
+    const rule = st && ruleById(st, item.ruleId);
+    const row = item.rowId ? S.rows.find((r) => r.id === item.rowId) : null;
+    if (row) row.reminders = (row.reminders || []).concat({ t: Date.now(), rule: item.ruleId, text: rule ? rule.text : '', resp });
+    C.log(S, 'reminder.answer', { studyId: job && job.studyId, jobId: item.jobId, laneId: item.laneId, rowId: item.rowId, text: rule ? rule.text : '', resp });
+    save();
+  }
+  function reminderBanner(job, st) {
+    const item = ui.reminderQueue.find((q) => q.jobId === job.id);
+    if (!item) return '';
+    const rule = ruleById(st, item.ruleId);
+    if (!rule) {
+      ui.reminderQueue = ui.reminderQueue.filter((q) => q !== item);
+      return '';
+    }
+    const row = item.rowId ? S.rows.find((r) => r.id === item.rowId) : null;
+    const more = ui.reminderQueue.filter((q) => q.jobId === job.id).length - 1;
+    const ctxText = row ? laneName(job, row.laneId) + ' · ' + C.rowLabel(st, row) : job.code;
+    let actions = '';
+    if (rule.ask === 'photo' || rule.ask === 'checklist') actions += `<button class="btn primary" data-act="remPhoto">📷 Take photo</button>`;
+    if (rule.ask === 'checklist') actions += `<button class="btn" data-act="remAnswer" data-resp="done">✓ Done</button>`;
+    if (rule.ask === 'waitReason') actions += `<div class="chipset">${st.waitReasons.map((w) => `<button class="chip" data-act="remWait" data-v="${esc(w)}">${esc(w)}</button>`).join('')}</div>`;
+    if (rule.ask === 'confirm') actions += `<button class="btn primary" data-act="remAnswer" data-resp="yes, same task">Yes, same task</button><button class="btn" data-act="remChange">Change task</button>`;
+    actions += `<button class="btn small ghost" data-act="remSnooze">Snooze 5 min</button>`;
+    if (rule.ask !== 'confirm') actions += `<button class="btn small ghost" data-act="remAnswer" data-resp="skipped">Skip</button>`;
+    actions += `<button class="btn small ghost" data-act="remOff">Turn off</button>`;
+    return `<div class="reminder" role="alert"><div class="rem-head">🔔 <b>${esc(rule.text)}</b>${more > 0 ? ` <span class="tag">+${more} more</span>` : ''}</div>
+      <div class="muted rem-ctx">${esc(ctxText)}</div><div class="row small-gap">${actions}</div></div>`;
+  }
+  function chipsHtml(list, selected, act, jobId) {
+    const sel = Array.isArray(selected) ? selected : [selected];
+    return `<div class="chipset">${list
+      .map((v) => `<button class="chip ${sel.includes(v) ? 'on' : ''}" data-act="${act}" data-v="${esc(v)}" data-job="${jobId || ''}">${esc(v)}</button>`)
+      .join('')}</div>`;
+  }
+  function gpsText(g) {
+    if (!g) return '';
+    return `📍 ${g.lat.toFixed(5)}, ${g.lon.toFixed(5)} (±${g.acc} m) · <a href="https://www.google.com/maps/search/?api=1&query=${g.lat},${g.lon}" target="_blank" rel="noopener">Open in Maps</a>`;
+  }
+  function getGps() {
+    return new Promise((res, rej) => {
+      if (!navigator.geolocation) return rej(new Error('Location is not available on this phone.'));
+      navigator.geolocation.getCurrentPosition(
+        (p) => res({ lat: Math.round(p.coords.latitude * 1e6) / 1e6, lon: Math.round(p.coords.longitude * 1e6) / 1e6, acc: Math.round(p.coords.accuracy || 0), t: Date.now() }),
+        (e) => rej(new Error(e && e.code === 1 ? 'Location permission was not given.' : 'Could not get a GPS fix. Try again outside.')),
+        { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 }
+      );
+    });
+  }
+  async function deleteJobMedia(jobIds) {
+    const ids = new Set(jobIds);
+    const gone = S.media.filter((m) => ids.has(m.jobId));
+    for (const m of gone) {
+      try { await Store.delBlob(m.id); } catch (e) { /* ignore */ }
+    }
+    S.media = S.media.filter((m) => !ids.has(m.jobId));
+  }
+  // object URLs for thumbnails (freed on every render)
+  let mediaUrls = [];
+  async function hydrateMedia() {
+    const els = document.querySelectorAll('[data-thumb]');
+    for (const el of els) {
+      try {
+        const b = await Store.getBlob(el.dataset.thumb);
+        if (!b) continue;
+        const u = URL.createObjectURL(b);
+        mediaUrls.push(u);
+        el.src = u;
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  // =====================================================================
   // Shared pieces
   // =====================================================================
   function header(title, sub, back) {
@@ -285,6 +679,12 @@
     const st = C.study(S);
     let h = header('Time Study', 'Field app · v' + VERSION);
     h += installBanner();
+    if (ui.legacy && !S.legacyImported) {
+      const L = ui.legacy;
+      h += `<section class="card hi"><b>Data from v0.1 found on this phone</b>
+        <p>${L.studies.length} stud${L.studies.length === 1 ? 'y' : 'ies'} and ${(L.jobs || []).length} job${(L.jobs || []).length === 1 ? '' : 's'}. Copy them into v0.2? The v0.1 app keeps its own copy, untouched.</p>
+        <div class="row"><button class="btn primary" data-act="legacyCopy">Copy into v0.2</button><button class="btn" data-act="legacyLater">Not now</button></div></section>`;
+    }
     if (!S.studies.length) {
       h += `<section class="card"><h2>Welcome</h2>
         <p>Start by creating a <b>study</b>. A study holds its own task list, settings and export columns. You can start timing right away in <b>open mode</b> and build the task list after a day or two.</p>
@@ -305,6 +705,17 @@
         <button class="btn primary" data-act="openJob" data-job="${j.id}">Resume</button></div></section>`;
     });
 
+    const wrapPending = S.jobs.filter((j) => j.status === 'ended' && !j.outcome && !j.exportedAt);
+    if (wrapPending.length) {
+      h += `<section class="card"><b>${wrapPending.length} job${wrapPending.length > 1 ? 's need' : ' needs'} a wrap-up</b> (outcome, issues).
+        <div class="row">${wrapPending.slice(0, 4).map((j) => `<button class="btn small" data-act="go" data-to="wrapup" data-job="${j.id}">${esc(j.code)}</button>`).join('')}</div></section>`;
+    }
+    const old = oldExportedJobs();
+    if (old.length) {
+      h += `<section class="card"><b>${old.length} exported job${old.length > 1 ? 's are' : ' is'} older than ${S.settings.clearDays} days.</b>
+        <p class="muted">Clearing them keeps addresses and photos off the phone. They are already in your Excel exports.</p>
+        <button class="btn small" data-act="clearOld">Clear old exported jobs</button></section>`;
+    }
     const unexported = S.jobs.filter((j) => j.status === 'ended' && !j.exportedAt);
     if (unexported.length) {
       h += `<section class="card warn"><b>${unexported.length} finished job${unexported.length > 1 ? 's' : ''} not exported yet.</b>
@@ -319,6 +730,7 @@
       <button class="tile" data-act="go" data-to="jobs"><span>▤</span>Jobs<small>${S.jobs.filter((j) => j.studyId === st.id).length} in this study</small></button>
       <button class="tile" data-act="go" data-to="backup"><span>⛁</span>Backup &amp; restore<small>last: ${esc(lastB)}</small></button>
       <button class="tile" data-act="go" data-to="help"><span>?</span>How to use</button>
+      <button class="tile" data-act="go" data-to="settings"><span>⚙</span>Settings<small>big buttons · sound · photos</small></button>
     </nav>`;
     const size = (localStorage.getItem(LS_KEY) || JSON.stringify(S)).length;
     h += `<p class="muted center">Using about ${bytesText(size)} on this phone.</p>`;
@@ -349,6 +761,8 @@
       <div class="two"><label>WO #<input id="j_wo" ${fld('wo', 'inputmode="numeric" autocomplete="off"')}></label><label>Op<input id="j_op" ${fld('op', 'autocomplete="off"')}></label></div>
       <div class="two"><label>Job type<select id="j_type" data-chg="draftField" data-f="jobType">${st.jobTypes.map((t) => `<option ${t === dj.jobType ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
       <label>Service center / area<input id="j_area" ${fld('area', 'autocomplete="off"')}></label></div>
+      <div class="row"><button class="btn small" data-act="draftGps">📍 ${dj.gps ? 'Update GPS' : 'Capture GPS'}</button><span class="muted">${dj.gps ? gpsText(dj.gps) : 'Optional · saves map coordinates (no internet needed)'}</span></div>
+      <label>Conditions (tap any)</label>${chipsHtml(st.conditions, dj.conditions || [], 'draftCond')}
     </section>
     <section class="card"><h3>Crew (up to 5 lanes)</h3>
       <p class="muted">Roles drive the analysis. Names are optional. Tick “reference only” for people you are not studying (rows export with the exclusion reason).</p>
@@ -407,10 +821,16 @@
         h += `<div id="undoBar" class="undo"><span class="what">Started <b>${esc(C.rowLabel(st, r))}</b></span>
           <button class="btn small" data-act="undo">Undo</button>
           <span class="muted">Started earlier:</span>
-          <button class="btn small" data-act="backdate" data-s="15">15s</button><button class="btn small" data-act="backdate" data-s="30">30s</button><button class="btn small" data-act="backdate" data-s="60">60s</button></div>`;
+          <button class="btn small" data-act="backdate" data-s="15">15s</button><button class="btn small" data-act="backdate" data-s="30">30s</button><button class="btn small" data-act="backdate" data-s="60">60s</button>
+          ${job.lanes.length > 1 && !(ui.undo.crewIds && ui.undo.crewIds.length) ? '<button class="btn small crew" data-act="crew">👥 Same for all crew</button>' : ''}</div>`;
       }
     }
 
+    if (job.paused) {
+      h += `<div class="pausebar">⏸ <b>Paused</b> (${esc(job.paused.reason)}) · <span data-since="${job.paused.start}">0:00</span>
+        <button class="btn small primary" data-act="resume">▶ Resume all</button></div>`;
+    }
+    h += reminderBanner(job, st);
     h += '</div><section class="lanes">';
     job.lanes.forEach((lane) => {
       const cur = C.openRow(S, job.id, lane.id);
@@ -432,8 +852,8 @@
           <button class="icon small" data-act="laneMenu" data-lane="${lane.id}" aria-label="Worker options">⋯</button>
         </div>
         <div class="lane-mid">
-          <div class="cur">${cur ? esc(C.rowLabel(st, cur)) : `<span class="muted">${lane.stopped ? 'Stopped — tap a task to restart' : 'Tap a task to start'}</span>`}
-            ${cur && cur.excl ? `<div class="tag warn">${esc(cur.excl)}</div>` : ''}</div>
+          <div class="cur">${cur ? esc(C.rowLabel(st, cur)) : `<span class="muted">${job.paused ? 'Paused' : lane.stopped ? 'Stopped — tap a task to restart' : 'Tap a task to start'}</span>`}
+            ${cur && cur.excl ? `<div class="tag warn">${esc(cur.excl)}</div>` : ''}${cur && cur.waitReason ? `<div class="tag">Waiting on: ${esc(cur.waitReason)}</div>` : ''}${mediaTag(cur)}</div>
           ${cur ? `<button class="vbadge ${valClass(val)}" data-act="cycleValue" data-row="${cur.id}" title="Tap to change Value">${esc(val || 'Value?')}${cur.value ? '*' : ''}</button>` : ''}
           <div class="timer">${cur ? `<span data-since="${cur.start}">0:00</span>` : ''}</div>
         </div>
@@ -473,24 +893,37 @@
     h += '</section>';
 
     h += `<nav class="actionbar">
-      <button data-act="details"><span>✎</span>Details</button>
+      <button data-act="photo"><span>📷</span>Photo</button>
+      <button data-act="voice"><span>🎤</span>Voice</button>
       <button data-act="talk"><span>💬</span>Talk to IE</button>
       <button data-act="note"><span>🗒</span>Note</button>
-      <button data-act="addWorker" ${job.lanes.length >= 5 ? 'disabled' : ''}><span>＋</span>Worker</button>
-      <button data-act="go" data-to="edit" data-job="${job.id}"><span>⏲</span>Edit</button>
+      <button data-act="more"><span>⋯</span>More</button>
       <button data-act="endJob" class="danger"><span>■</span>End job</button>
     </nav>`;
+    if (ui.locked) {
+      h += `<div class="lock"><div class="lockbox"><div class="lock-ico">🔒</div><b>Pocket lock is on</b><p>The clock keeps running. Taps do nothing until you unlock.</p>
+        <input type="range" min="0" max="100" value="0" data-lock aria-label="Slide to unlock"><small>Slide all the way right to unlock</small></div></div>`;
+    }
     return h;
   }
 
+  function mediaTag(row) {
+    const n = row ? S.media.filter((x) => !x.deleted && x.rowId === row.id).length : 0;
+    return n ? `<div class="tag ok">📎 ${n}</div>` : '';
+  }
   function doStart(job, laneId, spec, method, opts) {
+    if (job.paused) {
+      C.resumeJob(S, job, false);
+      toast('Pause ended. Other workers start again on your next tap.');
+    }
     const res = C.startTask(S, job, laneId, spec, method, opts);
     if (res.same) {
       toast('Already timing that for this worker.');
       return;
     }
     ui.selLane[job.id] = laneId;
-    ui.undo = { rowId: res.row.id, until: Date.now() + 5000, jobId: job.id };
+    ui.undo = { rowId: res.row.id, until: Date.now() + 5000, jobId: job.id, crewIds: [] };
+    if (method !== 'talk') onTaskStarted(job, res.row, res.prev);
     save();
     render();
     feedback(laneId);
@@ -517,7 +950,10 @@
         .join('')}</select></label>
       <label>Area<input data-chg="jobField" data-f="area" value="${esc(job.area)}"></label></div>
       <p class="muted">Elapsed ${C.fmtDur(m.elapsedSec)} · logged ${C.fmtDur(m.loggedSec)} · crew ${m.crew} · VA ${m.vaPct}% · NVAN ${m.nvanPct}% · NVA ${m.nvaPct}% · data quality ${m.dqPct}%</p>
-    </section>`;
+      <div class="row"><button class="btn small" data-act="gps" data-job="${job.id}">📍 ${job.gps ? 'Update GPS' : 'Capture GPS'}</button><span class="muted">${job.gps ? gpsText(job.gps) : 'No GPS saved'}</span></div>
+      ${(job.pauses || []).length ? `<p class="muted">Pauses: ${job.pauses.map((p) => esc(p.reason) + ' ' + C.fmtClock(p.start).slice(0, 5) + '–' + C.fmtClock(p.end).slice(0, 5)).join(' · ')}</p>` : ''}
+    </section>
+    <section class="card"><h3>Wrap-up</h3>${wrapChips(job, st)}</section>`;
     job.lanes.forEach((lane) => {
       const rows = C.laneRows(S, job.id, lane.id);
       h += `<section class="card"><div class="row between"><h3>${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''}${lane.ref ? ' <em class="tag">ref only</em>' : ''}</h3>
@@ -536,12 +972,77 @@
           .join('')}
       </section>`;
     });
+    const media = C.liveMedia(S, job.id);
+    h += `<section class="card"><h3>Photos, video &amp; voice (${media.length})</h3>${media.length ? '' : '<p class="muted">None yet. Use 📷 / 🎤 on the job screen.</p>'}
+      <div class="mediagrid">${media.map((x) => mediaTile(x, job, st)).join('')}</div></section>`;
     const notes = S.notes.filter((n) => n.jobId === job.id);
     if (notes.length) {
       h += `<section class="card"><h3>General notes (Notes_Log)</h3>${notes.map((n) => `<p><b>${C.fmtClock(n.t).slice(0, 5)}</b> ${esc(n.text)}</p>`).join('')}</section>`;
     }
     h += `<section class="card"><button class="btn block" data-act="go" data-to="export">Go to export</button></section>`;
     return h + footer();
+  }
+
+  function wrapChips(job, st) {
+    return `<label>How did this job end?</label>${chipsHtml(st.outcomes, job.outcome || '', 'setOutcome', job.id)}
+      <label>Issues seen (tap any)</label>${chipsHtml(st.issueTags, job.issues || [], 'toggleIssue', job.id)}
+      <label>Conditions (tap any)</label>${chipsHtml(st.conditions, job.conditions || [], 'toggleCond', job.id)}`;
+  }
+  function mediaTile(x, job, st) {
+    const row = S.rows.find((r) => r.id === x.rowId);
+    const icon = x.kind === 'photo' ? `<img data-thumb="${x.id}" alt="">` : `<span class="micon">${x.kind === 'video' ? '🎥' : '🎤'}</span>`;
+    return `<button class="mtile" data-act="mediaView" data-id="${x.id}">${icon}<b>${esc(x.name)}</b><small>${C.fmtClock(x.t).slice(0, 5)} · ${esc(row ? laneName(job, row.laneId) + ' · ' + C.rowLabel(st, row) : x.purpose || 'job')}</small>${x.caption ? `<small>“${esc(x.caption)}”</small>` : ''}</button>`;
+  }
+
+  // =====================================================================
+  // WRAP-UP (job end) — J3 outcome, J4 issues, F1 conditions, after photo, voice takeaway
+  // =====================================================================
+  function scrWrapup() {
+    const job = getJob(view.jobId);
+    if (!job) return go('home'), null;
+    const st = C.study(S, job.studyId);
+    const m = C.jobMetrics(S, job);
+    let h = header(job.code + ' wrap-up', job.location || '', 'home');
+    h += `<section class="card"><div class="stats"><div><b>${C.fmtDur(m.elapsedSec)}</b><small>elapsed (cycle) time</small></div><div><b>${(m.crewLaborSec / 3600).toFixed(2)} h</b><small>crew labor hrs</small></div>
+      <div><b>${(m.loggedSec / 3600).toFixed(2)} h</b><small>logged labor hrs</small></div><div><b>${m.dqPct}%</b><small>data quality</small></div></div>
+      <div class="vbar"><span class="v-va" style="width:${m.vaPct}%"></span><span class="v-nvan" style="width:${m.nvanPct}%"></span><span class="v-nva" style="width:${m.nvaPct}%"></span><span class="v-none" style="width:${m.noValuePct}%"></span></div>
+      <p class="muted">VA ${m.vaPct}% · NVAN ${m.nvanPct}% · NVA ${m.nvaPct}%${m.noValuePct ? ' · no value ' + m.noValuePct + '%' : ''} · travel ${m.travelCaptured ? 'captured' : '<b>not captured</b>'}${m.waitSec ? ' · waits ' + C.fmtDur(m.waitSec) : ''} · 📷 ${m.photos} · 🎥 ${m.videos} · 🎤 ${m.voices}</p></section>
+      <section class="card">${wrapChips(job, st)}
+      <div class="row"><button class="btn" data-act="wrapPhoto" data-job="${job.id}">📷 After photo</button><button class="btn" data-act="wrapVoice" data-job="${job.id}">🎤 Voice takeaway (~20 s)</button></div></section>
+      <section class="card"><p><b>Recommended:</b> save a backup file so nothing is lost if the phone has a problem.</p>
+      <div class="row"><button class="btn primary" data-act="saveBackup">Save backup</button><button class="btn" data-act="wrapDone" data-job="${job.id}" data-to="export">Done → Export</button><button class="btn" data-act="wrapDone" data-job="${job.id}">Done</button></div></section>`;
+    return h + footer();
+  }
+
+  // =====================================================================
+  // SETTINGS (this phone)
+  // =====================================================================
+  function scrSettings() {
+    const st = S.settings;
+    let h = header('Settings', 'This phone only', 'home');
+    h += `<section class="card">
+      <label class="check"><input type="checkbox" data-chg="setting" data-f="bigButtons" ${st.bigButtons ? 'checked' : ''}>Big-button mode (gloves, sunlight)</label>
+      <label class="check"><input type="checkbox" data-chg="setting" data-f="sound" ${st.sound ? 'checked' : ''}>Sound for reminders</label>
+      <label>Photo size saved<select data-chg="setting" data-f="photoMaxPx">${[[1024, 'Small (1024 px) — saves space'], [1600, 'Standard (1600 px)'], [2048, 'Large (2048 px)'], [0, 'Original (largest files)']]
+        .map(([v, l]) => `<option value="${v}" ${Number(st.photoMaxPx) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label>Remind me to clear exported jobs after (days)<input type="number" min="1" max="365" data-chg="setting" data-f="clearDays" value="${esc(st.clearDays)}"></label>
+      <p class="muted">Dark mode follows the phone setting.</p></section>
+      <section class="card"><h3>Phone storage</h3><p id="storeInfo" class="muted">Checking…</p></section>`;
+    return h + footer();
+  }
+  async function fillStorageInfo() {
+    const el = document.getElementById('storeInfo');
+    if (!el) return;
+    let t = '';
+    try {
+      if (navigator.storage && navigator.storage.estimate) {
+        const e = await navigator.storage.estimate();
+        t += `Using ${bytesText(e.usage || 0)} of about ${bytesText(e.quota || 0)} available to this app. `;
+      }
+      if (navigator.storage && navigator.storage.persisted) t += (await navigator.storage.persisted()) ? 'Storage is protected from automatic clean-up. ' : 'Storage is not yet protected (install the app to the home screen). ';
+    } catch (e) { /* ignore */ }
+    const n = C.liveMedia(S).length;
+    el.textContent = t + n + ' media file' + (n === 1 ? '' : 's') + ' on this phone.';
   }
 
   function rowEditorHtml(st, job, row, laneId, isNew) {
@@ -564,6 +1065,7 @@
       <label>Excluded<select id="f_excl"><option value="">Not excluded</option>${Array.from(new Set(st.exclusions.concat(r.excl ? [r.excl] : [])))
         .map((x) => `<option ${x === r.excl ? 'selected' : ''}>${esc(x)}</option>`)
         .join('')}</select></label></div>
+      <label>Wait reason<select id="f_wait"><option value="">—</option>${Array.from(new Set(st.waitReasons.concat(r.waitReason ? [r.waitReason] : []))).map((x) => `<option ${x === r.waitReason ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>
       <datalist id="phraseList">${(S.recentPhrases || []).map((p) => `<option value="${esc(p)}">`).join('')}</datalist>
       <div class="row"><button class="btn primary" data-act="saveRow" data-row="${r.id || ''}" data-lane="${esc(laneId || '')}">Save</button>
       <button class="btn" data-act="closeModal">Cancel</button>
@@ -603,6 +1105,8 @@
       ['tasks', 'Task list'],
       ['labels', 'Labels & re-code'],
       ['lists', 'Lists & settings'],
+      ['field', 'Field lists'],
+      ['reminders', 'Reminders'],
       ['pack', 'Study pack'],
     ]
       .map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="studyTab" data-tab="${k}">${l}</button>`)
@@ -611,6 +1115,8 @@
     if (tab === 'labels') h += studyLabels(st);
     if (tab === 'lists') h += studyLists(st);
     if (tab === 'pack') h += studyPackTab(st);
+    if (tab === 'field') h += studyField(st);
+    if (tab === 'reminders') h += studyReminders(st);
     return h + footer();
   }
 
@@ -696,6 +1202,39 @@
       <label>Long task (min)<input type="number" min="5" max="600" data-chg="tidy" data-f="longMin" value="${st.tidy.longMin}"></label></div></section>`;
   }
 
+  function studyField(st) {
+    const list = (f, label, hint) =>
+      `<label>${label}<textarea rows="5" data-chg="studyList" data-f="${f}">${esc((st[f] || []).join('\n'))}</textarea></label>${hint ? `<p class="muted">${hint}</p>` : ''}`;
+    return `<section class="card"><p class="muted">One per line. These become one-tap chips in the field and travel with the study pack.</p>
+      ${list('waitReasons', 'Wait reasons', 'Asked when a wait runs long; saved on the row (Wait reason).')}
+      ${list('outcomes', 'Job outcomes', 'Picked once at job end, e.g. “Already done on arrival”.')}
+      ${list('issueTags', 'Issue tags', 'Tap any that applied to the job.')}
+      ${list('conditions', 'Conditions', 'Weather, ground and site chips on the job card.')}</section>`;
+  }
+  function studyReminders(st) {
+    const taskOpts = (sel) => `<option value="">(any wait / idle task)</option>` + C.orderedTasks(st).filter((t) => !t.hidden || t.id === sel)
+      .map((t) => `<option value="${t.id}" ${t.id === sel ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+    let h = `<section class="card"><p class="muted">Reminders pop up as a banner with a beep and vibration <b>while the app is open</b>. Each one can be snoozed, skipped or turned off. Answers are saved on the row (Row_Extras → Reminder responses).</p>
+      <div class="row"><button class="btn small" data-act="remAdd" data-kind="taskStart">+ Photo when a task starts</button><button class="btn small" data-act="remAdd" data-kind="taskEnd">+ Photo when a task ends</button>
+      <button class="btn small" data-act="remAdd" data-kind="waitOver">+ Wait reason</button>${st.reminders.length ? '' : '<button class="btn small" data-act="remDefaults">Add standard set</button>'}</div></section>`;
+    st.reminders.forEach((r) => {
+      const needsTask = r.when === 'taskStart' || r.when === 'taskEnd';
+      const hasMin = r.when === 'waitOver' || r.when === 'noTap' || r.when === 'every';
+      h += `<section class="card rem-edit ${r.on ? '' : 'off'}">
+        <div class="row between"><label class="check"><input type="checkbox" data-chg="remField" data-id="${r.id}" data-f="on" ${r.on ? 'checked' : ''}><b>${esc(WHEN[r.when] || r.when)}${hasMin ? ' ' + esc(r.minutes) + ' min' : ''}</b></label>
+        <button class="icon small" data-act="remDel" data-id="${r.id}" aria-label="Delete">✕</button></div>
+        <label>Message<input data-chg="remField" data-id="${r.id}" data-f="text" value="${esc(r.text)}"></label>
+        <div class="two"><label>When<select data-chg="remField" data-id="${r.id}" data-f="when">${Object.entries(WHEN).map(([k, l]) => `<option value="${k}" ${k === r.when ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label>Ask for<select data-chg="remField" data-id="${r.id}" data-f="ask">${Object.entries(ASK).map(([k, l]) => `<option value="${k}" ${k === r.ask ? 'selected' : ''}>${l}</option>`).join('')}</select></label></div>
+        ${needsTask || r.when === 'waitOver' ? `<label>Task<select data-chg="remField" data-id="${r.id}" data-f="taskId">${needsTask ? taskOpts(r.taskId).replace('(any wait / idle task)', '(choose a task)') : taskOpts(r.taskId)}</select></label>` : ''}
+        ${hasMin ? `<label>Minutes<input type="number" min="1" max="240" data-chg="remField" data-id="${r.id}" data-f="minutes" value="${esc(r.minutes)}"></label>` : ''}
+        ${needsTask && !r.taskId ? '<p class="muted">Pick a task, or this reminder never fires.</p>' : ''}
+      </section>`;
+    });
+    h += `<section class="card"><p class="muted">Always on: the wrap-up screen at job end (outcome, issues, after photo, voice takeaway) and the “not exported yet” warning.</p></section>`;
+    return h;
+  }
+
   function studyPackTab(st) {
     return `<section class="card"><h3>Study pack file</h3>
       <p>One small file with this study’s task list, lists, settings and export profiles. Share it through OneDrive or Teams so every observer uses the same codes. <b>Job data is not included.</b></p>
@@ -754,6 +1293,23 @@
       <div class="row"><button class="btn" data-act="copyRows" data-hdr="0" ${sel.length ? '' : 'disabled'}>Copy rows (no header)</button>
       <button class="btn" data-act="copyRows" data-hdr="1" ${sel.length ? '' : 'disabled'}>Copy with header</button></div>
       <p class="muted">Copy = fastest path when the workbook is already open: click the first empty row of the target sheet and paste.</p></section>`;
+    const ids = new Set(sel);
+    const med = C.liveMedia(S).filter((x) => ids.has(x.jobId));
+    const key = Array.from(ids).sort().join(',');
+    if (ui.mediaZip && ui.mediaZip.key && ui.mediaZip.key !== key) ui.mediaZip = null;
+    const total = med.reduce((a, x) => a + (x.size || 0), 0);
+    h += `<section class="card"><h3>5 · Photos, video &amp; voice</h3>`;
+    if (!med.length) h += '<p class="muted">No media in the selected jobs.</p>';
+    else {
+      h += `<p>${med.length} file${med.length > 1 ? 's' : ''} · about ${bytesText(total)}. They go in a separate <b>_media.zip</b> with a media_index.csv. The Excel file’s Media_Index sheet lists them.</p>`;
+      if (total > 150 * 1048576) h += '<p class="muted">That is large for a phone. If saving fails, export fewer jobs at a time.</p>';
+      if (ui.mediaZip && ui.mediaZip.busy) h += '<p>Preparing… keep the app open.</p>';
+      else if (ui.mediaZip && ui.mediaZip.blob) {
+        h += `<button class="btn primary block" data-act="saveZip">Save ${esc(ui.mediaZip.name)} (${bytesText(ui.mediaZip.blob.size)})</button>`;
+        if (ui.mediaZip.missing) h += `<p class="muted">${ui.mediaZip.missing} file(s) were not on this phone and were skipped.</p>`;
+      } else h += '<button class="btn block" data-act="prepZip">Prepare media zip</button><p class="muted">Two steps so the phone’s share sheet opens reliably.</p>';
+    }
+    h += '</section>';
     return h + footer();
   }
 
@@ -819,9 +1375,21 @@
       <section class="card"><h3>Restore</h3><p>Use after a lost, broken or new phone, or to combine two phones.</p>
       <button class="btn block" data-act="restore" data-mode="merge">Add a backup to this phone (keeps what is here)</button>
       <button class="btn block danger" data-act="restore" data-mode="replace">Replace everything with a backup</button></section>
+      <section class="card"><h3>On-phone auto-backups</h3><p class="muted">Saved inside the app every 30 min during a job, at each job end, and before any restore (last 6 kept). They undo mistakes — they do <b>not</b> protect against a lost phone. Photos are not in backup files; save them with the media zip on the Export screen.</p>
+      <div id="snapList"><p class="muted">Loading…</p></div><button class="btn small" data-act="snapNow">Save one now</button></section>
       <section class="card"><h3>Clear this phone</h3><p class="muted">Removes all studies and jobs from this phone. Export and back up first.</p>
       <button class="btn danger small" data-act="wipe">Delete all data on this phone</button></section>`;
     return h + footer();
+  }
+
+  async function fillSnaps() {
+    const el = document.getElementById('snapList');
+    if (!el) return;
+    let keys = [];
+    try { keys = (await Store.snapKeys()).sort().reverse(); } catch (e) { /* ignore */ }
+    el.innerHTML = keys.length
+      ? keys.map((k) => `<div class="row between snap"><span>${esc(k)}</span><button class="btn small" data-act="snapRestore" data-key="${esc(k)}">Restore</button></div>`).join('')
+      : '<p class="muted">None yet.</p>';
   }
 
   // =====================================================================
@@ -839,9 +1407,18 @@
       <li><b>Talk to IE</b> marks time the crew spends talking to you so it’s excluded. Tap ↩ Back when they’re done.</li>
       <li><b>End job</b>, then <b>Export</b>. The check step suggests fixes for tiny rows, small gaps and overlaps. Save the Excel file to OneDrive or Teams.</li>
       <li>After a day or two in open mode, build the task list in <b>Study setup</b> and <b>Re-code</b> the early steps in one tap each.</li></ol></section>
+      <section class="card"><h3>New in v0.2</h3><ul>
+      <li><b>📷 Photo / 🎤 Voice</b> on the job screen (🎥 Video in ⋯ More). Each file is named like JOB03_Photo04 and linked to the worker and task running at that moment.</li>
+      <li><b>Reminders</b> pop up while the app is open: job-start checklist, “what are they waiting on?”, “still on the same task?”, and photo prompts you set per task (Study setup → Reminders).</li>
+      <li><b>👥 Same for all crew</b> appears right after a tap — one more tap starts that task for everyone.</li>
+      <li><b>⏸ Pause all</b> (⋯ More) for lunch or an observer break. No fake rows, no gap warnings.</li>
+      <li><b>🔒 Pocket lock</b> (⋯ More) keeps the clock running while stray taps do nothing. Slide to unlock.</li>
+      <li><b>Wrap-up</b> at job end: outcome, issue and condition chips, after photo, voice takeaway.</li>
+      <li><b>📍 GPS</b> saves coordinates (works without signal). The address field is still typed.</li>
+      <li><b>Export</b> adds Media_Index and a separate _media.zip with every photo, video and voice note.</li></ul></section>
       <section class="card"><h3>Tips</h3><ul>
       <li>Tap ☀ on the job screen to keep the screen on. If your phone doesn’t support it, set Auto-Lock to a longer time during studies.</li>
-      <li>Reminders and timers only run while the app is open on screen.</li>
+      <li>Reminders and timers only run while the app is open on screen. Turn on <b>Big-button mode</b> in Settings for gloves.</li>
       <li>Save a backup at the end of each day. Phone storage is not a backup.</li>
       <li>One person can follow about 2–3 active workers accurately.</li></ul></section>
       <section class="card"><h3>Pasting into the template</h3><p>Open the export file, copy the rows from <b>${'MTS_Paste'}</b> (without the header row), and paste at the first empty row of the Master Time Study sheet in a <b>copy</b> of the workbook. Row_Extras holds extra fields; its Line # matches the same row.</p></section>
@@ -849,16 +1426,22 @@
     return h + footer();
   }
 
-  const SCREENS = { home: scrHome, newjob: scrNewJob, live: scrLive, edit: scrEdit, jobs: scrJobs, study: scrStudy, export: scrExport, profile: scrProfile, backup: scrBackup, help: scrHelp };
+  const SCREENS = { home: scrHome, newjob: scrNewJob, live: scrLive, edit: scrEdit, jobs: scrJobs, study: scrStudy, export: scrExport, profile: scrProfile, backup: scrBackup, help: scrHelp, wrapup: scrWrapup, settings: scrSettings };
 
   function render() {
     const fn = SCREENS[view.name] || scrHome;
     const html = fn();
     if (html == null) return;
+    mediaUrls.forEach((u) => URL.revokeObjectURL(u));
+    mediaUrls = [];
     $app.innerHTML = html;
     $app.className = 'scr-' + view.name;
+    document.body.classList.toggle('big', !!S.settings.bigButtons);
     setSaveState(Store.busy ? 'saving' : 'saved');
     tick();
+    if (view.name === 'edit') hydrateMedia();
+    if (view.name === 'backup') fillSnaps();
+    if (view.name === 'settings') fillStorageInfo();
   }
 
   function tick() {
@@ -872,7 +1455,11 @@
       const bar = document.getElementById('undoBar');
       if (bar) bar.remove();
     }
+    if (ui.rec && now - ui.rec.start >= ui.rec.max * 1000 && ui.rec.rec.state === 'recording') ui.rec.rec.stop();
+    tickN = (tickN + 1) % 5;
+    if (tickN === 0) checkReminders();
   }
+  let tickN = 0;
 
   // =====================================================================
   // Actions (buttons)
@@ -952,6 +1539,7 @@
       const warn = j.exportedAt ? '' : '\n\nThis job has NOT been exported.';
       if (!confirm('Delete ' + j.code + ' and all its rows from this phone?' + warn)) return;
       if (!j.exportedAt && !confirm('Are you sure? This cannot be undone (unless you have a backup).')) return;
+      deleteJobMedia([j.id]);
       S.rows = S.rows.filter((r) => r.jobId !== j.id);
       S.notes = S.notes.filter((n) => n.jobId !== j.id);
       S.jobs = S.jobs.filter((x) => x.id !== j.id);
@@ -982,6 +1570,9 @@
         studyId: st.id, date: v('j_date') || C.ymd(), observer, location: v('j_loc').trim(), wo: v('j_wo').trim(), op: v('j_op').trim(),
         jobType: v('j_type'), area: v('j_area').trim(), lanes: ui.draftLanes,
       });
+      if (ui.draftJob && ui.draftJob.gps) job.gps = ui.draftJob.gps;
+      if (ui.draftJob && ui.draftJob.conditions) job.conditions = ui.draftJob.conditions.slice();
+      rulesFor(st, 'jobStart').forEach((r) => queueReminder(r, job, null, null));
       ui.draftLanes = null;
       ui.draftJob = null;
       ui.selLane[job.id] = job.lanes[0].id;
@@ -1023,6 +1614,7 @@
     },
     undo: () => {
       if (!ui.undo) return;
+      (ui.undo.crewIds || []).slice().reverse().forEach((id) => C.undoStart(S, id));
       C.undoStart(S, ui.undo.rowId);
       ui.undo = null;
       save();
@@ -1091,6 +1683,7 @@
         <label>Row note (goes to the Notes column)<textarea id="d_note" rows="2">${esc(row.note)}</textarea></label>
         <div class="two"><label>Value for this row<select id="d_value">${['', 'VA', 'NVAN', 'NVA'].map((v) => `<option value="${v}" ${(row.value || '') === v ? 'selected' : ''}>${v || 'Task default (' + ((C.taskById(st, row.taskId) || {}).value || '—') + ')'}</option>`).join('')}</select></label>
         <label>Excluded<select id="d_excl"><option value="">Not excluded</option>${st.exclusions.map((x) => `<option ${x === row.excl ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label></div>
+        <label>Wait reason (for waits / idle)<select id="d_wait"><option value="">—</option>${Array.from(new Set(st.waitReasons.concat(row.waitReason ? [row.waitReason] : []))).map((x) => `<option ${x === row.waitReason ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>
         <p class="muted">Tip: tap the 🎤 on your keyboard to dictate.</p>
         <div class="row"><button class="btn primary" data-act="detailsSave" data-row="${row.id}">Save</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
     },
@@ -1102,6 +1695,7 @@
       row.note = document.getElementById('d_note').value.trim();
       row.value = document.getElementById('d_value').value || null;
       row.excl = document.getElementById('d_excl').value;
+      row.waitReason = document.getElementById('d_wait').value;
       rememberPhrase(row.desc);
       C.log(S, 'row.details', { studyId: row.studyId, jobId: row.jobId, laneId: row.laneId, rowId: row.id, before, after: C.clone(row) });
       save();
@@ -1202,16 +1796,10 @@
       C.endJob(S, job);
       ui.undo = null;
       ui.exportJobIds = null;
+      ui.reminderQueue = ui.reminderQueue.filter((q) => q.jobId !== job.id);
       save();
-      const m = C.jobMetrics(S, job);
-      go('home');
-      openModal(`<h2>${esc(job.code)} ended</h2>
-        <div class="stats"><div><b>${C.fmtDur(m.elapsedSec)}</b><small>elapsed (cycle) time</small></div><div><b>${(m.crewLaborSec / 3600).toFixed(2)} h</b><small>crew labor hrs</small></div>
-        <div><b>${(m.loggedSec / 3600).toFixed(2)} h</b><small>logged labor hrs</small></div><div><b>${m.dqPct}%</b><small>data quality</small></div></div>
-        <div class="vbar"><span class="v-va" style="width:${m.vaPct}%"></span><span class="v-nvan" style="width:${m.nvanPct}%"></span><span class="v-nva" style="width:${m.nvaPct}%"></span><span class="v-none" style="width:${m.noValuePct}%"></span></div>
-        <p class="muted">VA ${m.vaPct}% · NVAN ${m.nvanPct}% · NVA ${m.nvaPct}%${m.noValuePct ? ' · no value ' + m.noValuePct + '%' : ''} (non-excluded rows) · travel ${m.travelCaptured ? 'captured' : '<b>not captured</b>'}</p>
-        <p><b>Recommended:</b> save a backup now so nothing is lost if the phone has a problem.</p>
-        <div class="row"><button class="btn primary" data-act="saveBackup">Save backup</button><button class="btn" data-act="go" data-to="export">Export</button><button class="btn" data-act="closeModal">Later</button></div>`);
+      snapshot('job end ' + job.code);
+      go('wrapup', { jobId: job.id });
     },
     // ----- edit rows
     editRow: (el) => {
@@ -1242,11 +1830,11 @@
       const taskId = v('f_task') || null;
       const label = v('f_label').trim();
       if (!taskId && !label) return alert('Choose a task or type a label.');
-      const changes = { taskId, label, start, end, desc: v('f_desc').trim(), note: v('f_note').trim(), value: v('f_value') || null, excl: v('f_excl') };
+      const changes = { taskId, label, start, end, desc: v('f_desc').trim(), note: v('f_note').trim(), value: v('f_value') || null, excl: v('f_excl'), waitReason: v('f_wait') };
       rememberPhrase(changes.desc);
       if (isNew) {
         const nr = Object.assign(
-          { id: C.uid('r'), jobId: job.id, studyId: job.studyId, laneId: el.dataset.lane, method: 'added in edit', edited: 'added later', auto: [], deleted: null },
+          { id: C.uid('r'), jobId: job.id, studyId: job.studyId, laneId: el.dataset.lane, method: 'added in edit', edited: 'added later', auto: [], deleted: null, reminders: [] },
           changes
         );
         S.rows.push(nr);
@@ -1624,10 +2212,382 @@
       if (!confirm('Delete ALL data on this phone?')) return;
       if (!confirm('Last check: have you exported and backed up? This cannot be undone.')) return;
       S = C.emptyState();
+      Store.clearBlobs().catch(() => {});
       save();
       go('home');
     },
+    // ===== Phase 2 actions =====
+    photo: () => {
+      const job = getJob(view.jobId);
+      captureFile('photo', { jobId: job.id, laneId: ui.selLane[job.id] });
+    },
+    video: () => {
+      const job = getJob(view.jobId);
+      closeModal();
+      captureFile('video', { jobId: job.id, laneId: ui.selLane[job.id] });
+    },
+    galleryPhoto: () => {
+      const job = getJob(view.jobId);
+      closeModal();
+      captureFile('photo', { jobId: job.id, laneId: ui.selLane[job.id] }, true);
+    },
+    voice: () => {
+      const job = getJob(view.jobId);
+      startVoice({ jobId: job.id, laneId: ui.selLane[job.id], purpose: 'Voice note' });
+    },
+    voiceStop: () => {
+      if (ui.rec && ui.rec.rec.state !== 'inactive') ui.rec.rec.stop();
+    },
+    voiceCancel: () => {
+      if (!ui.rec) return closeModal();
+      ui.rec.cancel = true;
+      if (ui.rec.rec.state !== 'inactive') ui.rec.rec.stop();
+    },
+    more: () => {
+      const job = getJob(view.jobId);
+      openModal(`<h2>More</h2><div class="moregrid">
+        <button class="tile" data-act="video"><span>🎥</span>Video</button>
+        <button class="tile" data-act="galleryPhoto"><span>🖼</span>Photo from gallery</button>
+        <button class="tile" data-act="details"><span>✎</span>Details<small>description · value · wait reason</small></button>
+        <button class="tile" data-act="${job.paused ? 'resume' : 'pause'}"><span>${job.paused ? '▶' : '⏸'}</span>${job.paused ? 'Resume all' : 'Pause all'}<small>lunch · observer break</small></button>
+        <button class="tile" data-act="lock"><span>🔒</span>Pocket lock</button>
+        <button class="tile" data-act="addWorker" ${job.lanes.length >= 5 ? 'disabled' : ''}><span>＋</span>Add worker</button>
+        <button class="tile" data-act="go" data-to="edit" data-job="${job.id}"><span>⏲</span>Edit timeline</button>
+        <button class="tile" data-act="gps" data-job="${job.id}"><span>📍</span>${job.gps ? 'Update GPS' : 'Capture GPS'}</button>
+        <button class="tile" data-act="briefing"><span>🛈</span>Crew briefing</button>
+      </div><button class="btn block" data-act="closeModal">Close</button>`);
+    },
+    crew: () => {
+      if (!ui.undo) return;
+      const job = getJob(ui.undo.jobId);
+      const made = C.applyToCrew(S, job, ui.undo.rowId);
+      ui.undo.crewIds = made;
+      ui.undo.until = Date.now() + 5000;
+      save();
+      render();
+      toast(made.length ? `Started the same task for ${made.length} more worker${made.length > 1 ? 's' : ''}.` : 'Everyone is already on that task (or not started yet).');
+    },
+    pause: () => {
+      openModal(`<h2>Pause all timing</h2><p class="muted">Every running task stops now. Time while paused is not logged and is not flagged as a gap. Tap “Resume all” to restart each worker’s task.</p>
+        <div class="chipset">${['Lunch', 'Observer break', 'Weather', 'Other'].map((r) => `<button class="chip" data-act="pauseGo" data-v="${r}">${r}</button>`).join('')}</div>
+        <button class="btn block" data-act="closeModal">Cancel</button>`);
+    },
+    pauseGo: (el) => {
+      const job = getJob(view.jobId);
+      C.pauseJob(S, job, el.dataset.v);
+      ui.undo = null;
+      save();
+      closeModal();
+      render();
+    },
+    resume: () => {
+      const job = getJob(view.jobId);
+      const made = C.resumeJob(S, job, true);
+      save();
+      closeModal();
+      render();
+      toast(`Resumed ${made.length} worker${made.length === 1 ? '' : 's'}.`);
+    },
+    lock: () => {
+      ui.locked = true;
+      closeModal();
+      render();
+    },
+    gps: (el) => {
+      const job = getJob(el.dataset.job || view.jobId);
+      toast('Getting GPS…', 20000);
+      getGps().then(
+        (g) => {
+          const before = job.gps;
+          job.gps = g;
+          C.log(S, 'job.gps', { studyId: job.studyId, jobId: job.id, before, after: g });
+          save();
+          closeModal();
+          render();
+          toast(`GPS saved (±${g.acc} m).`);
+        },
+        (e) => toast(e.message, 4500)
+      );
+    },
+    draftGps: () => {
+      toast('Getting GPS…', 20000);
+      getGps().then(
+        (g) => {
+          ui.draftJob.gps = g;
+          render();
+          toast(`GPS saved (±${g.acc} m).`);
+        },
+        (e) => toast(e.message, 4500)
+      );
+    },
+    draftCond: (el) => {
+      const d = ui.draftJob;
+      d.conditions = d.conditions || [];
+      d.conditions = d.conditions.includes(el.dataset.v) ? d.conditions.filter((x) => x !== el.dataset.v) : d.conditions.concat(el.dataset.v);
+      render();
+    },
+    // ----- reminders
+    remPhoto: () => {
+      const job = getJob(view.jobId);
+      const item = ui.reminderQueue.find((q) => q.jobId === job.id);
+      if (!item) return;
+      captureFile('photo', { jobId: job.id, laneId: item.laneId, rowId: item.rowId, reminder: item, purpose: 'reminder' });
+    },
+    remAnswer: (el) => {
+      const job = getJob(view.jobId);
+      const item = ui.reminderQueue.find((q) => q.jobId === job.id);
+      if (!item) return;
+      answerReminder(item, el.dataset.resp);
+      render();
+    },
+    remWait: (el) => {
+      const job = getJob(view.jobId);
+      const item = ui.reminderQueue.find((q) => q.jobId === job.id);
+      if (!item) return;
+      const row = S.rows.find((r) => r.id === item.rowId);
+      if (row) {
+        const before = row.waitReason;
+        row.waitReason = el.dataset.v;
+        C.log(S, 'row.waitReason', { studyId: row.studyId, jobId: row.jobId, laneId: row.laneId, rowId: row.id, before, after: row.waitReason });
+      }
+      answerReminder(item, 'wait reason: ' + el.dataset.v);
+      render();
+    },
+    remChange: () => {
+      const job = getJob(view.jobId);
+      const item = ui.reminderQueue.find((q) => q.jobId === job.id);
+      if (!item) return;
+      answerReminder(item, 'changed task');
+      if (item.laneId) ui.selLane[job.id] = item.laneId;
+      render();
+      const pad = document.querySelector('.pad');
+      if (pad) pad.scrollIntoView({ behavior: 'smooth' });
+      toast('Pick the new task on the pad.');
+    },
+    remSnooze: () => {
+      const job = getJob(view.jobId);
+      const item = ui.reminderQueue.find((q) => q.jobId === job.id);
+      if (!item) return;
+      ui.reminderQueue = ui.reminderQueue.filter((q) => q !== item);
+      ui.snoozed.push({ item, until: Date.now() + 5 * 60000 });
+      C.log(S, 'reminder.snooze', { jobId: job.id, rowId: item.rowId, laneId: item.laneId });
+      save();
+      render();
+    },
+    remOff: () => {
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      const item = ui.reminderQueue.find((q) => q.jobId === job.id);
+      if (!item) return;
+      const rule = ruleById(st, item.ruleId);
+      if (rule && confirm('Turn off this reminder for the whole study?\n\n“' + rule.text + '”\n\n(Turn it back on in Study setup → Reminders.)')) {
+        rule.on = false;
+        markPackDirty(st);
+        ui.reminderQueue = ui.reminderQueue.filter((q) => q.ruleId !== rule.id);
+        C.log(S, 'reminder.off', { studyId: st.id, text: rule.text });
+        save();
+        render();
+      }
+    },
+    // ----- wrap-up
+    setOutcome: (el) => {
+      const job = getJob(el.dataset.job);
+      const before = job.outcome;
+      job.outcome = job.outcome === el.dataset.v ? '' : el.dataset.v;
+      C.log(S, 'job.outcome', { studyId: job.studyId, jobId: job.id, before, after: job.outcome });
+      save();
+      render();
+    },
+    toggleIssue: (el) => toggleJobList(el, 'issues'),
+    toggleCond: (el) => toggleJobList(el, 'conditions'),
+    wrapPhoto: (el) => captureFile('photo', { jobId: el.dataset.job, purpose: 'job end (after photo)' }),
+    wrapVoice: (el) => startVoice({ jobId: el.dataset.job, purpose: 'Job takeaway (about 20 s)', max: 60 }),
+    wrapDone: (el) => {
+      const job = getJob(el.dataset.job);
+      job.wrapDone = true;
+      C.log(S, 'job.wrapup', { studyId: job.studyId, jobId: job.id, outcome: job.outcome, issues: job.issues, conditions: job.conditions });
+      save();
+      go(el.dataset.to || 'home');
+    },
+    // ----- media in Edit
+    mediaView: async (el) => {
+      const m = S.media.find((x) => x.id === el.dataset.id);
+      if (!m) return;
+      let b;
+      try { b = await Store.getBlob(m.id); } catch (e) { b = null; }
+      if (!b) return alert('The file for ' + m.name + ' is not on this phone (it may have been restored from a backup without media).');
+      const u = URL.createObjectURL(b);
+      mediaUrls.push(u);
+      const body = m.kind === 'photo' ? `<img class="viewer" src="${u}" alt="${esc(m.name)}">` : m.kind === 'video' ? `<video class="viewer" src="${u}" controls playsinline></video>` : `<audio src="${u}" controls></audio>`;
+      openModal(`<h2>${esc(m.name)}</h2>${body}<p class="muted">${esc(C.fmtClock(m.t))} · ${bytesText(m.size || 0)}${m.caption ? ' · ' + esc(m.caption) : ''}</p>
+        <div class="row"><button class="btn" data-act="mediaCaption" data-id="${m.id}">Caption</button><button class="btn danger" data-act="mediaDelete" data-id="${m.id}">Delete</button><button class="btn" data-act="closeModal">Close</button></div>`);
+    },
+    mediaCaption: (el) => {
+      const m = S.media.find((x) => x.id === el.dataset.id);
+      const c = prompt('Caption for ' + m.name, m.caption || '');
+      if (c == null) return;
+      const before = m.caption;
+      m.caption = c.trim();
+      C.log(S, 'media.caption', { jobId: m.jobId, rowId: m.rowId, name: m.name, before, after: m.caption });
+      save();
+      closeModal();
+      render();
+    },
+    mediaDelete: async (el) => {
+      const m = S.media.find((x) => x.id === el.dataset.id);
+      if (!m || !confirm('Delete ' + m.name + ' from this phone? (The number is not reused.)')) return;
+      m.deleted = 'user';
+      try { await Store.delBlob(m.id); } catch (e) { /* ignore */ }
+      C.log(S, 'media.delete', { jobId: m.jobId, rowId: m.rowId, name: m.name });
+      save();
+      closeModal();
+      render();
+    },
+    // ----- media zip
+    prepZip: async () => {
+      const st = C.study(S);
+      const ids = new Set(ui.exportJobIds || []);
+      const list = C.liveMedia(S).filter((m) => ids.has(m.jobId));
+      if (!list.length) return;
+      ui.mediaZip = { busy: true };
+      render();
+      try {
+        const files = [];
+        let missing = 0;
+        for (const m of list) {
+          const b = await Store.getBlob(m.id);
+          if (!b) { missing++; continue; }
+          files.push({ name: m.file, data: new Uint8Array(await b.arrayBuffer()) });
+        }
+        const csv = ['Index name,File,Kind,Job,Time,Worker,Task,Caption'].concat(list.map((m) => {
+          const job = getJob(m.jobId);
+          const row = S.rows.find((r) => r.id === m.rowId);
+          const q = (x) => '"' + String(x == null ? '' : x).replace(/"/g, '""') + '"';
+          return [m.name, m.file, m.kind, job ? job.date + '_' + job.code : '', C.ymd(m.t) + ' ' + C.fmtClock(m.t), laneName(job, m.laneId), row ? C.rowLabel(st, row) : m.purpose, m.caption].map(q).join(',');
+        }));
+        files.push({ name: 'media_index.csv', data: new TextEncoder().encode('\ufeff' + csv.join('\r\n')) });
+        const bytes = window.XLSXLite.zipStore(files);
+        const jobs = list.map((m) => getJob(m.jobId)).filter(Boolean);
+        const counts = {};
+        jobs.forEach((j) => (counts[j.observer] = (counts[j.observer] || 0) + 1));
+        const observer = Object.entries(counts).sort((a, b) => b[1] - a[1])[0][0];
+        const fn = C.exportFileName(S, st, observer);
+        const n = Math.max(1, S.exportNames[fn.base] || 1);
+        ui.mediaZip = { blob: new Blob([bytes], { type: 'application/zip' }), name: fn.base + (n > 1 ? '_v' + n : '') + '_media.zip', count: files.length - 1, missing, key: Array.from(ids).sort().join(',') };
+      } catch (e) {
+        ui.mediaZip = null;
+        alert('Could not build the media zip: ' + e.message + '\n\nTry fewer jobs at a time.');
+      }
+      render();
+    },
+    saveZip: () => {
+      const z = ui.mediaZip;
+      if (!z || !z.blob) return;
+      saveBlob(z.blob, z.name).then((r) => {
+        if (r === 'cancelled') return toast('Not saved.');
+        C.log(S, 'export.media', { file: z.name, files: z.count });
+        save();
+        toast('Saved ' + z.name, 4000);
+      });
+    },
+    // ----- snapshots, v0.1 copy, clean-up
+    snapNow: () => snapshot('manual').then(() => { render(); toast('Saved an on-phone backup.'); }),
+    snapRestore: async (el) => {
+      const key = el.dataset.key;
+      if (!confirm('Go back to the on-phone backup from ' + key + '?\n\nA backup of how things are right now is saved first, so you can undo this.')) return;
+      await snapshot('before restore');
+      const raw = await Store.getSnap(key);
+      if (!raw) return alert('That backup could not be read.');
+      S = C.upgradeState(Object.assign(C.emptyState(), JSON.parse(raw)));
+      C.log(S, 'snapshot.restore', { key });
+      save();
+      go('home');
+      toast('Restored the on-phone backup.');
+    },
+    legacyCopy: () => {
+      const L = ui.legacy;
+      if (!L) return;
+      const before = S.studies.length;
+      if (!S.studies.length && !S.jobs.length) {
+        const keep = S.settings;
+        S = C.upgradeState(Object.assign(C.emptyState(), C.clone(L)));
+        S.settings = keep;
+      } else {
+        S = C.restoreBackup(S, { kind: 'time-study-backup', state: C.clone(L) }, 'merge');
+      }
+      if (!S.activeStudyId && S.studies[0]) S.activeStudyId = S.studies[0].id;
+      S.legacyImported = Date.now();
+      C.log(S, 'legacy.copy', { from: 'v0.1', studies: L.studies.length, jobs: (L.jobs || []).length, hadStudies: before });
+      ui.legacy = null;
+      save();
+      snapshot('after copying v0.1 data');
+      go('home');
+      toast('Copied your v0.1 data. The v0.1 app still has its own copy.', 4500);
+    },
+    legacyLater: () => {
+      S.legacyImported = 'skipped';
+      ui.legacy = null;
+      save();
+      render();
+    },
+    clearOld: async () => {
+      const old = oldExportedJobs();
+      if (!old.length || !confirm(`Remove ${old.length} exported job${old.length > 1 ? 's' : ''} older than ${S.settings.clearDays} days (rows, notes, photos) from this phone?\n\nThey are already in your exported Excel files.`)) return;
+      const ids = old.map((j) => j.id);
+      await deleteJobMedia(ids);
+      const set = new Set(ids);
+      S.rows = S.rows.filter((r) => !set.has(r.jobId));
+      S.notes = S.notes.filter((n) => !set.has(n.jobId));
+      S.jobs = S.jobs.filter((j) => !set.has(j.id));
+      C.log(S, 'jobs.clearOld', { count: ids.length, codes: old.map((j) => j.date + '_' + j.code) });
+      save();
+      render();
+      toast('Cleared ' + ids.length + ' old jobs.');
+    },
+    // ----- study reminders editor
+    remAdd: (el) => {
+      const st = C.study(S);
+      const kind = el.dataset.kind;
+      const first = C.orderedTasks(st).find((t) => !t.hidden);
+      const r = kind === 'taskStart' || kind === 'taskEnd'
+        ? { id: C.uid('m'), on: true, when: kind, taskId: first ? first.id : '', ask: 'photo', text: kind === 'taskStart' ? 'Photo before this step starts' : 'Photo now that this step is done' }
+        : { id: C.uid('m'), on: true, when: 'waitOver', minutes: 5, ask: 'waitReason', text: 'What are they waiting on?' };
+      st.reminders.push(r);
+      markPackDirty(st);
+      save();
+      render();
+    },
+    remDel: (el) => {
+      const st = C.study(S);
+      if (!confirm('Delete this reminder?')) return;
+      st.reminders = st.reminders.filter((r) => r.id !== el.dataset.id);
+      markPackDirty(st);
+      save();
+      render();
+    },
+    remDefaults: () => {
+      const st = C.study(S);
+      if (!confirm('Add the standard reminders (job start checklist, wait reason, no-tap check, 30-min auto-backup)?')) return;
+      st.reminders = st.reminders.concat(C.defaultReminders());
+      markPackDirty(st);
+      save();
+      render();
+    },
   };
+
+  function toggleJobList(el, key) {
+    const job = getJob(el.dataset.job);
+    const v = el.dataset.v;
+    const before = (job[key] || []).slice();
+    job[key] = before.includes(v) ? before.filter((x) => x !== v) : before.concat(v);
+    C.log(S, 'job.' + key, { studyId: job.studyId, jobId: job.id, before, after: job[key] });
+    save();
+    render();
+  }
+  function oldExportedJobs() {
+    const cut = Date.now() - (Number(S.settings.clearDays) || 30) * 86400000;
+    return S.jobs.filter((j) => j.status === 'ended' && j.exportedAt && j.exportedAt < cut);
+  }
 
   function curProfile() {
     const st = C.study(S);
@@ -1745,6 +2705,29 @@
       markPackDirty(C.study(S));
       save();
     },
+    setting: (el) => {
+      const f = el.dataset.f;
+      const before = S.settings[f];
+      S.settings[f] = el.type === 'checkbox' ? el.checked : f === 'photoMaxPx' || f === 'clearDays' ? Math.max(0, Number(el.value) || 0) : el.value;
+      if (f === 'clearDays' && !S.settings.clearDays) S.settings.clearDays = 30;
+      C.log(S, 'setting', { field: f, before, after: S.settings[f] });
+      if (f === 'sound' && S.settings.sound) unlockAudio();
+      save();
+      render();
+    },
+    remField: (el) => {
+      const st = C.study(S);
+      const r = ruleById(st, el.dataset.id);
+      if (!r) return;
+      const f = el.dataset.f;
+      if (f === 'on') r.on = el.checked;
+      else if (f === 'minutes') r.minutes = Math.max(1, Number(el.value) || 1);
+      else r[f] = el.value;
+      if (f === 'when' && (r.when === 'waitOver' || r.when === 'noTap' || r.when === 'every') && !r.minutes) r.minutes = r.when === 'every' ? 30 : r.when === 'noTap' ? 10 : 5;
+      markPackDirty(st);
+      save();
+      if (f !== 'text') render();
+    },
     fieldTick: (el) => {
       const p = curProfile();
       const k = el.dataset.f;
@@ -1760,13 +2743,19 @@
   // Wiring
   // =====================================================================
   document.addEventListener('click', (ev) => {
+    unlockAudio();
+    if (ui.locked && !ev.target.closest('.lock')) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
     const el = ev.target.closest('[data-act]');
     if (!el || el.disabled) return;
     const fn = A[el.dataset.act];
     if (!fn) return;
     // the dark area around a pop-up: only a tap on the area itself closes it
     if (el.dataset.act === 'modalBg') {
-      if (ev.target === el) closeModal();
+      if (ev.target === el && !ui.rec) closeModal();
       return;
     }
     // a tap on a text box or list inside a worker card should not switch workers
@@ -1781,10 +2770,19 @@
   document.addEventListener('input', (ev) => {
     const el = ev.target.closest('[data-chg="draftField"]');
     if (el && ui.draftJob) ui.draftJob[el.dataset.f] = el.value;
+    if (ev.target.matches('[data-lock]') && Number(ev.target.value) >= 95) {
+      ui.locked = false;
+      render();
+      toast('Unlocked.');
+    }
+  });
+  document.addEventListener('change', (ev) => {
+    if (ev.target.matches('[data-lock]') && Number(ev.target.value) < 95) ev.target.value = 0; // snap back
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       if (ui.wakeWanted && !ui.wakeLock && 'wakeLock' in navigator) requestWake();
+      checkReminders();
       if (view.name === 'live') render();
     }
   });
@@ -1828,6 +2826,10 @@
     await Store.init();
     const loaded = await Store.read();
     if (loaded) S = Object.assign(C.emptyState(), loaded);
+    C.upgradeState(S);
+    if (!S.legacyImported) {
+      try { ui.legacy = await readLegacy(); } catch (e) { ui.legacy = null; }
+    }
     if (S.studies.length && !C.study(S)) S.activeStudyId = S.studies[0].id;
     const active = S.jobs.find((j) => j.status === 'active');
     view = active ? { name: 'live', jobId: active.id } : { name: 'home' };

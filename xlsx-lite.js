@@ -1,6 +1,6 @@
 /*!
  * Time Study Field App — xlsx-lite.js
- * Version 0.1.0 · 2026-12-16
+ * Version 0.1.0 · 2026-12-16 (unchanged in v0.2.0 · 2026-12-18; zipStore is now also used for the media zip)
  * A tiny, dependency-free Excel (.xlsx) writer that works offline.
  * It builds the workbook XML and packs it in a plain ZIP (no compression),
  * which Excel, Excel Online and Excel for phones all open normally.

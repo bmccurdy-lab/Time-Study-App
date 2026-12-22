@@ -1,6 +1,6 @@
 # Time Study Field App
 
-**Version 0.2.0 · 2026-12-18 · Phase 2 build (field-ready)**
+**Version 0.3.0 · 2026-12-22 · v0.3 build (lap timer, equipment lanes, saved routines, auto-chain)**
 
 A free, offline phone app for time studies. One observer times up to five workers with one tap per task change, captures photos / video / voice on the spot, and exports an Excel file that pastes straight into a time study template.
 
@@ -12,10 +12,10 @@ A free, offline phone app for time studies. One observer times up to five worker
 
 | Link | What it is |
 |---|---|
-| `https://YOURNAME.github.io/time-study-app/` | **v0.2.0** — current app |
+| `https://YOURNAME.github.io/time-study-app/` | **v0.3.0** — current app (upgrades v0.2 data in place) |
 | `https://YOURNAME.github.io/time-study-app/v1/` | **v0.1.0** — the tested Phase 1 build, kept unchanged as an archive |
 
-They keep separate data on the phone. v0.2 offers a one-tap **Copy into v0.2** the first time it opens; v0.1's own copy is never changed.
+v0.1 keeps separate data on the phone. The current app offers a one-tap **Copy into v0.2** the first time it opens; v0.1's own copy is never changed.
 
 ## Files
 
@@ -23,8 +23,8 @@ They keep separate data on the phone. v0.2 offers a one-tap **Copy into v0.2** t
 |---|---|
 | `index.html` | The page the phone opens |
 | `styles.css` | Look and layout (big buttons, color = value, dark mode, big-button mode) |
-| `app.js` | Screens, buttons, media capture, reminders |
-| `core.js` | Timing, NEXT prediction, cycles, crew / pause logic, export check, export builder |
+| `app.js` | Screens, buttons, media capture, reminders, equipment cards, routine and auto-chain screens |
+| `core.js` | Timing, NEXT prediction, cycles, crew / pause logic, laps, routines, auto-chain rules, equipment summary, export check, export builder |
 | `xlsx-lite.js` | Builds the Excel file and the media zip on the phone |
 | `sw.js` | Saves the app on the phone so it opens with no signal |
 | `manifest.webmanifest` + `icons/` | Home-screen icon and name |
@@ -37,7 +37,19 @@ They keep separate data on the phone. v0.2 offers a one-tap **Copy into v0.2** t
 3. Phones show **"Update ready"** at the bottom of the home screen next time they open with signal.
 4. Roll back any file from its **History** in GitHub.
 
-## What is new in v0.2.0
+## What is new in v0.3.0
+
+| Plan ID | Feature |
+|---|---|
+| A2 | ⟳ Lap timer for repeated steps — each lap is its own row; count, average, best and worst on the card; Lap # in Row_Extras |
+| F2 | 🚜 Equipment lanes (up to 3) — Working / Idle / Travelling / Loading / Down on the card; Equipment_Log sheet; kept out of crew labor hours |
+| S4 | Saved routines — copy the steps from a timed job; "step 4 of 9" on each worker; next step on the NEXT button |
+| S7 | Auto-chain rules — "GLW starts 301 Dig → Excavator: Working"; suggested from your data, approved by you, undone with Undo, marked auto-chain |
+| — | On-phone backup taken automatically before an update; deleting a study now also deletes its photos and voice notes |
+
+**Data:** v0.3 uses the same phone storage as v0.2 and upgrades it in place (new fields only, nothing removed). An on-phone backup of the v0.2 data is saved first (Backup & restore → On-phone auto-backups). To roll back, restore the v0.2.0 files from GitHub History.
+
+## What was new in v0.2.0
 
 | Plan ID | Feature |
 |---|---|
@@ -53,7 +65,7 @@ They keep separate data on the phone. v0.2 offers a one-tap **Copy into v0.2** t
 | S1 (backups) | On-phone auto-backups (last 6) + restore |
 | X2 | Media_Index sheet + `_media.zip` |
 
-**Still to come:** lap timer (A2), equipment lanes (F2), saved routines (S4), auto-chain rules (S7), app PIN (P2), Task_Stats and dashboards (Phase 3).
+**Still to come:** Task_Stats, on-phone dashboards and the append-only importer macro (Phase 3). App PIN (P2) intentionally left out (see the Phase 2 guide).
 
 ## Data safety in plain words
 

@@ -1,4 +1,4 @@
-/* Time Study Field App — styles.css — v0.2.0 · 2026-12-18
+/* Time Study Field App — styles.css — v0.3.0 · 2026-12-22 (v0.3 additions at the end)
    Big buttons, plain look, color means value: green VA · amber NVAN · red NVA · grey not set */
 :root {
   --navy: #0f2a44; --teal: #0ea5a4; --bg: #f1f5f9; --card: #ffffff; --ink: #0f172a; --muted: #64748b; --line: #e2e8f0;
@@ -218,3 +218,29 @@ body.big .actionbar button { min-height: 68px; font-size: .78rem; }
 body.big .scr-live { padding-bottom: 104px; }
 body.big .chip, body.big .btn.small { min-height: 46px; }
 @media (max-width: 380px) { .moregrid { grid-template-columns: 1fr 1fr; } }
+
+/* ===== v0.3 additions (2026-12-22) ===== */
+.lane.equip { border-style: dashed; border-left-style: solid; }
+.lane-n.eq { background: #475569; }
+.eq-row { display: flex; flex-wrap: wrap; gap: .35rem; }
+.eqs { flex: 1 1 30%; min-height: 46px; border: 0; border-radius: 10px; background: var(--vbg); color: var(--ink); font-weight: 700; font-size: .82rem; border-bottom: 3px solid var(--v) !important; cursor: pointer; padding: .25rem .4rem; }
+.eqs.on { background: var(--v); color: #fff; }
+.eqs.v-nvan.on { color: #1f1300; }
+.eqs.v-none.on { color: var(--ink); outline: 2px solid var(--muted); }
+.next-row .lapbtn { flex: 1 1 30%; min-height: var(--tap); background: var(--navy); color: #fff; font-size: 1rem; padding: .3rem .6rem; }
+.lapbtn small { display: block; font-size: .65rem; opacity: .85; font-weight: 600; }
+.lapinfo { font-size: .8rem; color: var(--muted); margin-bottom: .3rem; font-variant-numeric: tabular-nums; }
+.routine { margin-bottom: .35rem; }
+.routine small { font-size: .78rem; color: var(--muted); }
+.rbar { height: 6px; border-radius: 3px; background: var(--none-bg); overflow: hidden; margin-bottom: .15rem; }
+.rbar span { display: block; height: 100%; background: var(--teal); }
+.btn.lap-on { background: var(--navy); color: #fff; border-color: var(--navy); }
+.eq-edit { display: flex; flex-wrap: wrap; gap: .3rem; align-items: center; margin: .4rem 0; padding-bottom: .4rem; border-bottom: 1px solid var(--line); }
+.eq-edit input { flex: 1 1 calc(100% - 20px); min-width: 0; }
+.eq-edit select { flex: 1 1 120px; width: auto; }
+ol.steps { list-style: none; counter-reset: s; padding-left: 0; margin: .4rem 0; }
+ol.steps li { counter-increment: s; display: flex; align-items: center; gap: .3rem; margin: .25rem 0; }
+ol.steps li::before { content: counter(s) "."; min-width: 1.7rem; font-weight: 700; color: var(--muted); }
+ol.steps li span { flex: 1; min-width: 0; }
+body.big .eqs { min-height: 64px; font-size: .95rem; }
+body.big .next-row .lapbtn { min-height: 72px; font-size: 1.15rem; }

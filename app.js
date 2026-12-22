@@ -1,7 +1,9 @@
 /*!
  * Time Study Field App — app.js
- * Version 0.2.0 · 2026-12-18 · Phase 2 build (field-ready)
- * New in 0.2: photos / video / voice, reminders, job wrap-up (outcome, issues, conditions),
+ * Version 0.3.0 · 2026-12-22 · v0.3 build
+ * New in 0.3: ⟳ lap timer (A2), equipment lanes (F2), saved routines (S4), auto-chain rules (S7),
+ * pre-update on-phone backup, media clean-up when a study or job is deleted.
+ * New in 0.2 (2026-12-18): photos / video / voice, reminders, job wrap-up (outcome, issues, conditions),
  * apply-to-crew, pause / resume, GPS, pocket lock, big-button mode, on-phone auto-backups,
  * media zip export, copy-from-v0.1. v0.1 data is never changed (separate storage).
  * Screens and buttons. All the timing/export logic lives in core.js.
@@ -25,7 +27,11 @@
     selLane: {}, padCat: 'all', undo: null, wakeWanted: false, wakeLock: null,
     exportJobIds: null, installEvt: null, profileId: null, lastIssues: [], swWaiting: null,
     reminderQueue: [], snoozed: [], fired: {}, legacy: null, locked: false, mediaZip: null, audio: null, rec: null,
+    draftEquip: null, chainSug: [], upgradedFrom: null,
   };
+  // taps that may set off an auto-chain rule (never Back, Talk, Lap, crew, resume or another chain)
+  const CHAIN_METHODS = new Set(['pad', 'next', 'next-alt', 'new', 'state']);
+  const EQ_KIND = { working: 'Counts as working', idle: 'Idle / waiting', travel: 'Travelling', down: 'Down / broken' };
   let modelCache = null;
 
   const esc = (v) =>
@@ -541,6 +547,7 @@
           if (match && !r.waitReason && sec >= (rule.minutes || 5) * 60) queueReminder(rule, job, lane.id, r.id);
         });
         rulesFor(st, 'noTap').forEach((rule) => {
+            if (lane.kind === 'equip') return; // machines can sit on one state for a long time
           const step = (rule.minutes || 10) * 60;
           if (sec >= step && !lane.ref) queueReminder(rule, job, lane.id, r.id, rule.id + '|' + r.id + '|' + Math.floor(sec / step));
         });
@@ -746,11 +753,12 @@
     const last = S.last && S.last.studyId === st.id ? S.last : S.last || {};
     const lanes = ui.draftLanes || (last.lanes && last.lanes.length ? C.clone(last.lanes) : [{ role: st.roles[0] || 'Worker', name: '', ref: false }]);
     ui.draftLanes = lanes;
+    const equip = ui.draftEquip || (ui.draftEquip = last.equip && last.equip.length ? C.clone(last.equip) : []);
     const roleOpts = (sel) =>
       Array.from(new Set(st.roles.concat(sel ? [sel] : [])))
         .map((r) => `<option ${r === sel ? 'selected' : ''}>${esc(r)}</option>`)
         .join('');
-    const dj = ui.draftJob || (ui.draftJob = { date: C.ymd(), observer: last.observer || '', location: '', wo: '', op: '', jobType: last.jobType || st.jobTypes[0] || '', area: last.area || '' });
+    const dj = ui.draftJob || (ui.draftJob = { date: C.ymd(), observer: last.observer || '', location: '', wo: '', op: '', jobType: last.jobType || st.jobTypes[0] || '', area: last.area || '', routineId: last.routineId && C.routineById(st, last.routineId) ? last.routineId : '' });
     const fld = (f, extra) => `data-chg="draftField" data-f="${f}" value="${esc(dj[f])}" ${extra || ''}`;
     let h = header('New job', st.name, 'home');
     h += `<section class="card">
@@ -779,6 +787,23 @@
         .join('')}
       ${lanes.length < 5 ? '<button class="btn small" data-act="draftAdd">+ Add worker</button>' : ''}
     </section>
+    <section class="card"><h3>Equipment (optional, up to 3)</h3>
+      <p class="muted">Time an excavator, vac truck or dump truck like a worker: one tap on Working, Idle or Travelling. Kept out of crew labor hours; exported to its own Equipment_Log sheet.</p>
+      ${equip
+        .map(
+          (e, i) => `<div class="lane-edit"><span class="lane-n eq">E${i + 1}</span>
+        <select data-chg="draftEqType" data-i="${i}">${Array.from(new Set(st.equipTypes.concat(e.type ? [e.type] : []))).map((t) => `<option ${t === e.type ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>
+        <input data-chg="draftEqName" data-i="${i}" value="${esc(e.name)}" placeholder="Unit # (optional)" autocomplete="off">
+        <button class="icon small" data-act="draftEqDel" data-i="${i}" aria-label="Remove">✕</button></div>`
+        )
+        .join('')}
+      ${equip.length < 3 ? '<button class="btn small" data-act="draftEqAdd">+ Add equipment</button>' : ''}
+    </section>
+    ${st.routines.length ? `<section class="card"><h3>Routine (optional)</h3>
+      <label>Follow a saved routine<select id="j_routine" data-chg="draftField" data-f="routineId"><option value="">None</option>${st.routines
+        .map((r) => `<option value="${r.id}" ${r.id === dj.routineId ? 'selected' : ''}>${esc(r.name)} · ${r.steps.length} steps${r.role ? ' · ' + esc(r.role) : ''}</option>`)
+        .join('')}</select></label>
+      <p class="muted">Each worker shows “step 4 of 9” and the next step becomes the NEXT button. It never starts a task by itself.</p></section>` : ''}
     <section class="card"><button class="btn block" data-act="briefing">Show crew briefing card</button>
       <button class="btn block primary big" data-act="startJob">Start job</button>
       <p class="muted">The clock for each worker starts on the first task you tap.</p></section>`;
@@ -818,11 +843,11 @@
     if (ui.undo && ui.undo.jobId === job.id && Date.now() < ui.undo.until) {
       const r = S.rows.find((x) => x.id === ui.undo.rowId);
       if (r && !r.deleted) {
-        h += `<div id="undoBar" class="undo"><span class="what">Started <b>${esc(C.rowLabel(st, r))}</b></span>
+        h += `<div id="undoBar" class="undo"><span class="what">${r.method === 'lap' ? 'New lap' : 'Started'} <b>${esc(C.rowLabel(st, r))}</b>${ui.undo.chainIds && ui.undo.chainIds.length ? ` <span class="tag hi">+${ui.undo.chainIds.length} auto-chain</span>` : ''}</span>
           <button class="btn small" data-act="undo">Undo</button>
           <span class="muted">Started earlier:</span>
           <button class="btn small" data-act="backdate" data-s="15">15s</button><button class="btn small" data-act="backdate" data-s="30">30s</button><button class="btn small" data-act="backdate" data-s="60">60s</button>
-          ${job.lanes.length > 1 && !(ui.undo.crewIds && ui.undo.crewIds.length) ? '<button class="btn small crew" data-act="crew">👥 Same for all crew</button>' : ''}</div>`;
+          ${C.workerLanes(job).length > 1 && !r.equip && !(ui.undo.crewIds && ui.undo.crewIds.length) ? '<button class="btn small crew" data-act="crew">👥 Same for all crew</button>' : ''}</div>`;
       }
     }
 
@@ -833,12 +858,23 @@
     h += reminderBanner(job, st);
     h += '</div><section class="lanes">';
     job.lanes.forEach((lane) => {
+      if (lane.kind === 'equip') {
+        h += equipLaneHtml(job, st, lane, selId);
+        return;
+      }
       const cur = C.openRow(S, job.id, lane.id);
       const rows = C.laneRows(S, job.id, lane.id);
       const last = rows[rows.length - 1];
       const curKey = cur ? C.rowKey(cur) : last ? C.rowKey(last) : null;
       const val = cur ? C.rowValue(st, cur) : '';
-      const preds = C.predictNext(st, mc.model, lane.role, curKey, 3);
+      let preds = C.predictNext(st, mc.model, lane.role, curKey, 3);
+      const rp = C.routineProgress(S, st, job, lane.id);
+      if (rp && rp.next && rp.next !== curKey) {
+        preds = [{ key: rp.next, pct: null, src: 'routine', step: rp.done + 1, n: rp.n }].concat(preds.filter((p) => p.key !== rp.next)).slice(0, 3);
+      }
+      const lapInfo = cur ? C.currentLap(S, st, job, lane.id) : null;
+      const curTask = cur ? C.taskById(st, cur.taskId) : null;
+      const showLap = !!(cur && cur.method !== 'talk' && !job.paused && (st.lapAll || (curTask && curTask.lap) || lapInfo));
       const back = backTarget(job, lane);
       const cyc = cur ? mc.cycles.map.get(cur.id) : null;
       let cycStart = null;
@@ -858,21 +894,27 @@
           <div class="timer">${cur ? `<span data-since="${cur.start}">0:00</span>` : ''}</div>
         </div>
         ${cyc ? `<div class="cycle">Cycle ${cyc} · <span data-since="${cycStart}">0:00</span>${mc.cycles.avgSec ? ' · typical ' + C.fmtDur(mc.cycles.avgSec) : ''}</div>` : ''}
+        ${routineHtml(st, rp)}${lapHtml(lapInfo)}
         <div class="next-row">
           ${preds
             .map(
               (p, i) => `<button class="${i === 0 ? 'next' : 'alt'} ${valClass(p.key.startsWith('T:') ? (C.taskById(st, p.key.slice(2)) || {}).value : '')}" data-act="next" data-lane="${lane.id}" data-key="${esc(p.key)}" data-i="${i}">
-              ${i === 0 ? '<small>NEXT</small>' : ''}${esc(C.keyLabel(st, p.key))}${p.pct != null ? ` <small>${p.pct}%</small>` : ''}</button>`
+              ${i === 0 ? '<small>NEXT' + (p.src === 'routine' ? ' · step ' + p.step + ' of ' + p.n : '') + '</small>' : ''}${esc(C.keyLabel(st, p.key))}${p.pct != null ? ` <small>${p.pct}%</small>` : ''}</button>`
             )
             .join('')}
+          ${showLap ? `<button class="lapbtn" data-act="lap" data-lane="${lane.id}">⟳ Lap <small>start lap ${lapInfo ? lapInfo.lap + 1 : 2}</small></button>` : ''}
           ${back ? `<button class="back" data-act="back" data-lane="${lane.id}" title="Back to previous task">↩ ${esc(C.rowLabel(st, back))}</button>` : ''}
         </div>
       </article>`;
     });
     h += '</section>';
 
-    // Task pad for the selected worker
+    // Task pad for the selected worker (or a state pad for equipment)
     const tasks = C.orderedTasks(st).filter((t) => !t.hidden);
+    if (sel.kind === 'equip') {
+      h += `<section class="pad"><div class="pad-head">States for <b>🚜 ${esc(sel.role)}${sel.name ? ' · ' + esc(sel.name) : ''}</b> <span class="muted">(tap a worker card to switch)</span></div>
+        <div class="taskgrid">${st.equipStates.map((x) => `<button class="task ${valClass(x.value)}" data-act="equipState" data-lane="${sel.id}" data-v="${esc(x.name)}">${esc(x.name)}</button>`).join('')}</div></section>`;
+    } else {
     h += `<section class="pad"><div class="pad-head">Task pad for <b>${esc(sel.role)}${sel.name ? ' · ' + esc(sel.name) : ''}</b> <span class="muted">(tap a worker card to switch)</span></div>`;
     if (tasks.length) {
       const cats = st.categories.filter((c) => tasks.some((t) => t.catId === c.id));
@@ -891,6 +933,7 @@
         <button class="task add" data-act="newStep">+ New step</button></div>`;
     }
     h += '</section>';
+    }
 
     h += `<nav class="actionbar">
       <button data-act="photo"><span>📷</span>Photo</button>
@@ -907,6 +950,31 @@
     return h;
   }
 
+  // ----- v0.3 live-screen pieces -----
+  function equipLaneHtml(job, st, lane, selId) {
+    const cur = C.openRow(S, job.id, lane.id);
+    const val = cur ? C.rowValue(st, cur) : '';
+    return `<article class="lane equip ${lane.id === selId ? 'sel' : ''} ${valClass(val)}" data-lane-card="${lane.id}" data-act="selLane" data-lane="${lane.id}">
+      <div class="lane-top"><span class="role">🚜 ${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''} <em class="tag">equipment</em></span>
+      <button class="icon small" data-act="laneMenu" data-lane="${lane.id}" aria-label="Equipment options">⋯</button></div>
+      <div class="lane-mid"><div class="cur">${cur ? esc(cur.label) : `<span class="muted">${job.paused ? 'Paused' : lane.stopped ? 'Stopped — tap a state to restart' : 'Tap a state to start'}</span>`}
+        ${cur && cur.waitReason ? `<div class="tag">Waiting on: ${esc(cur.waitReason)}</div>` : ''}${mediaTag(cur)}</div>
+      <div class="timer">${cur ? `<span data-since="${cur.start}">0:00</span>` : ''}</div></div>
+      <div class="eq-row">${st.equipStates
+        .map((x) => `<button class="eqs ${valClass(x.value)} ${cur && C.normLabel(cur.label) === C.normLabel(x.name) ? 'on' : ''}" data-act="equipState" data-lane="${lane.id}" data-v="${esc(x.name)}">${esc(x.name)}</button>`)
+        .join('')}</div>
+    </article>`;
+  }
+  function routineHtml(st, rp) {
+    if (!rp) return '';
+    const pct = Math.round((100 * rp.done) / rp.n);
+    return `<div class="routine"><div class="rbar"><span style="width:${pct}%"></span></div>
+      <small>${esc(rp.routine.name)} · step ${rp.done} of ${rp.n}${rp.next ? ' · next: ' + esc(C.keyLabel(st, rp.next)) : ' · all steps done ✓'}${rp.skipped.length ? ' · skipped ' + rp.skipped.length : ''}</small></div>`;
+  }
+  function lapHtml(li) {
+    if (!li) return '';
+    return `<div class="lapinfo">⟳ Lap ${li.lap}${li.n ? ` · ${li.n} done · avg ${C.fmtDur(li.avg)} · best ${C.fmtDur(li.min)} · worst ${C.fmtDur(li.max)}` : ''}</div>`;
+  }
   function mediaTag(row) {
     const n = row ? S.media.filter((x) => !x.deleted && x.rowId === row.id).length : 0;
     return n ? `<div class="tag ok">📎 ${n}</div>` : '';
@@ -921,12 +989,20 @@
       toast('Already timing that for this worker.');
       return;
     }
-    ui.selLane[job.id] = laneId;
-    ui.undo = { rowId: res.row.id, until: Date.now() + 5000, jobId: job.id, crewIds: [] };
+    if (method !== 'state') ui.selLane[job.id] = laneId; // equipment taps keep the worker's task pad on screen
+    ui.undo = { rowId: res.row.id, until: Date.now() + 5000, jobId: job.id, crewIds: [], chainIds: [] };
     if (method !== 'talk') onTaskStarted(job, res.row, res.prev);
+    if (CHAIN_METHODS.has(method)) ui.undo.chainIds = C.runChains(S, job, res.row, res.prev);
     save();
     render();
     feedback(laneId);
+    if (ui.undo.chainIds.length) {
+      const st = C.study(S, job.studyId);
+      toast('Auto-chain: ' + ui.undo.chainIds.map((id) => {
+        const r = S.rows.find((x) => x.id === id);
+        return laneName(job, r.laneId) + ' → ' + C.rowLabel(st, r);
+      }).join(' · '), 3500);
+    }
   }
 
   // =====================================================================
@@ -956,7 +1032,7 @@
     <section class="card"><h3>Wrap-up</h3>${wrapChips(job, st)}</section>`;
     job.lanes.forEach((lane) => {
       const rows = C.laneRows(S, job.id, lane.id);
-      h += `<section class="card"><div class="row between"><h3>${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''}${lane.ref ? ' <em class="tag">ref only</em>' : ''}</h3>
+      h += `<section class="card"><div class="row between"><h3>${lane.kind === 'equip' ? '🚜 ' : ''}${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''}${lane.ref ? ' <em class="tag">ref only</em>' : ''}</h3>
         <button class="btn small" data-act="addRow" data-lane="${lane.id}">+ Add row</button></div>
         ${rows.length ? '' : '<p class="muted">No rows yet.</p>'}
         ${rows
@@ -983,6 +1059,26 @@
     return h + footer();
   }
 
+  function wrapExtras(job, st) {
+    const parts = [];
+    const rt = C.routineText(S, st, job);
+    if (rt) parts.push(`<p><b>Routine</b> (${esc((C.routineById(st, job.routineId) || {}).name || '')}): ${esc(rt)}</p>`);
+    const laps = C.lapRuns(S, st, job).filter((x) => x.stats.n);
+    if (laps.length) {
+      parts.push(`<p><b>Laps</b></p><ul class="tight">${laps
+        .map((x) => `<li>${esc(x.lane.role)} · ${esc(x.label)}: ${x.stats.n} laps · avg ${C.fmtDur(x.stats.avg)} · best ${C.fmtDur(x.stats.min)} · worst ${C.fmtDur(x.stats.max)}</li>`)
+        .join('')}</ul>`);
+    }
+    const eq = C.equipSummary(S, st, job).filter((e) => e.total);
+    if (eq.length) {
+      parts.push(`<p><b>Equipment</b></p><ul class="tight">${eq
+        .map((e) => `<li>${esc(e.lane.role)}${e.lane.name ? ' ' + esc(e.lane.name) : ''}: ${C.fmtDur(e.total)} logged · <b>${e.usePct}% working</b> · idle ${C.fmtDur(e.idle)}${e.down ? ' · down ' + C.fmtDur(e.down) : ''}</li>`)
+        .join('')}</ul>`);
+    }
+    const m = C.jobMetrics(S, job);
+    if (m.chained) parts.push(`<p class="muted">${m.chained} row${m.chained > 1 ? 's were' : ' was'} started by auto-chain rules (marked “auto-chain”).</p>`);
+    return parts.length ? `<section class="card">${parts.join('')}</section>` : '';
+  }
   function wrapChips(job, st) {
     return `<label>How did this job end?</label>${chipsHtml(st.outcomes, job.outcome || '', 'setOutcome', job.id)}
       <label>Issues seen (tap any)</label>${chipsHtml(st.issueTags, job.issues || [], 'toggleIssue', job.id)}
@@ -1007,6 +1103,7 @@
       <div><b>${(m.loggedSec / 3600).toFixed(2)} h</b><small>logged labor hrs</small></div><div><b>${m.dqPct}%</b><small>data quality</small></div></div>
       <div class="vbar"><span class="v-va" style="width:${m.vaPct}%"></span><span class="v-nvan" style="width:${m.nvanPct}%"></span><span class="v-nva" style="width:${m.nvaPct}%"></span><span class="v-none" style="width:${m.noValuePct}%"></span></div>
       <p class="muted">VA ${m.vaPct}% · NVAN ${m.nvanPct}% · NVA ${m.nvaPct}%${m.noValuePct ? ' · no value ' + m.noValuePct + '%' : ''} · travel ${m.travelCaptured ? 'captured' : '<b>not captured</b>'}${m.waitSec ? ' · waits ' + C.fmtDur(m.waitSec) : ''} · 📷 ${m.photos} · 🎥 ${m.videos} · 🎤 ${m.voices}</p></section>
+      ${wrapExtras(job, st)}
       <section class="card">${wrapChips(job, st)}
       <div class="row"><button class="btn" data-act="wrapPhoto" data-job="${job.id}">📷 After photo</button><button class="btn" data-act="wrapVoice" data-job="${job.id}">🎤 Voice takeaway (~20 s)</button></div></section>
       <section class="card"><p><b>Recommended:</b> save a backup file so nothing is lost if the phone has a problem.</p>
@@ -1055,8 +1152,10 @@
     const r = row || {};
     const lane = job.lanes.find((l) => l.id === (r.laneId || laneId));
     return `<h2>${isNew ? 'Add a row' : 'Edit row'} · ${esc(lane ? lane.role : '')}</h2>
-      <label>Task<select id="f_task"><option value="">(free-text step — no code)</option>${groups}</select></label>
-      <label>Free-text label / original label<input id="f_label" value="${esc(r.label || '')}" autocomplete="off"></label>
+      ${lane && lane.kind === 'equip'
+        ? `<label>State<select id="f_state">${Array.from(new Set(st.equipStates.map((x) => x.name).concat(r.label ? [r.label] : []))).map((n) => `<option ${n === r.label ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>`
+        : `<label>Task<select id="f_task"><option value="">(free-text step — no code)</option>${groups}</select></label>
+      <label>Free-text label / original label<input id="f_label" value="${esc(r.label || '')}" autocomplete="off"></label>`}
       <div class="two"><label>Start (hh:mm:ss)<input id="f_start" type="time" step="1" value="${r.start ? C.fmtClock(r.start) : ''}"></label>
       <label>End (hh:mm:ss)<input id="f_end" type="time" step="1" value="${r.end ? C.fmtClock(r.end) : ''}"></label></div>
       <label>Task description<input id="f_desc" value="${esc(r.desc || '')}" list="phraseList" autocomplete="off"></label>
@@ -1107,6 +1206,9 @@
       ['lists', 'Lists & settings'],
       ['field', 'Field lists'],
       ['reminders', 'Reminders'],
+      ['equip', 'Equipment'],
+      ['routines', 'Routines'],
+      ['chains', 'Auto-chain'],
       ['pack', 'Study pack'],
     ]
       .map(([k, l]) => `<button class="${tab === k ? 'on' : ''}" data-act="studyTab" data-tab="${k}">${l}</button>`)
@@ -1117,6 +1219,9 @@
     if (tab === 'pack') h += studyPackTab(st);
     if (tab === 'field') h += studyField(st);
     if (tab === 'reminders') h += studyReminders(st);
+    if (tab === 'equip') h += studyEquip(st);
+    if (tab === 'routines') h += studyRoutines(st);
+    if (tab === 'chains') h += studyChains(st);
     return h + footer();
   }
 
@@ -1141,6 +1246,7 @@
           <select data-chg="taskValue" data-id="${t.id}" aria-label="Default value">${['', 'VA', 'NVAN', 'NVA'].map((v) => `<option value="${v}" ${t.value === v ? 'selected' : ''}>${v || '—'}</option>`).join('')}</select>
           <button class="icon small" data-act="taskMove" data-id="${t.id}" data-d="-1" ${ti === 0 ? 'disabled' : ''} aria-label="Up">↑</button>
           <button class="icon small" data-act="taskMove" data-id="${t.id}" data-d="1" ${ti === ts.length - 1 ? 'disabled' : ''} aria-label="Down">↓</button>
+          <button class="btn tiny ${t.lap ? 'lap-on' : ''}" data-act="taskLap" data-id="${t.id}" title="Show the Lap button for this task">⟳ ${t.lap ? 'Lap on' : 'Lap'}</button>
           <button class="btn tiny" data-act="taskHide" data-id="${t.id}">${t.hidden ? 'Show' : 'Hide'}</button>
           ${usage.get(t.id) ? `<small class="muted">${usage.get(t.id)} rows</small>` : `<button class="icon small" data-act="taskDel" data-id="${t.id}" aria-label="Delete">✕</button>`}
         </div>`
@@ -1192,6 +1298,9 @@
       ${list('exclusions', 'Exclusion reasons (one per line)', 'Use the exact wording your template expects in the Excluded column.')}
       <label>Reason used by “Talk to IE”<select data-chg="studyField" data-f="talkReason">${excl(st.talkReason)}</select></label>
       <label>Reason used for “reference only” workers<select data-chg="studyField" data-f="refReason">${excl(st.refReason)}</select></label></section>
+      <section class="card"><h3>Lap timer</h3>
+      <label class="check"><input type="checkbox" data-chg="studyBool" data-f="lapAll" ${st.lapAll ? 'checked' : ''}>Show ⟳ Lap on every task</label>
+      <p class="muted">Off = only on tasks marked ⟳ Lap in the Task list. Each lap is its own row of the same task, numbered in Row_Extras → Lap #.</p></section>
       <section class="card"><h3>Cycles</h3><p class="muted">A new cycle starts each time a worker begins this task. “Auto” uses the most common first work step of each job${cs ? ` (now: <b>${esc(C.keyLabel(st, cs))}</b>)` : ''}.</p>
       <label>Cycle starts at<select data-chg="studyField" data-f="cycleStart">${cycOpts
         .map((k) => `<option value="${esc(k)}" ${st.cycleStart === k ? 'selected' : ''}>${k === 'auto' ? 'Auto' : k === 'none' ? 'Do not number cycles' : esc(C.keyLabel(st, k))}</option>`)
@@ -1235,6 +1344,106 @@
     return h;
   }
 
+  // ----- v0.3 study setup tabs -----
+  function keyOptions(st, sel) {
+    const all = C.orderedTasks(st)
+      .filter((t) => !t.hidden || 'T:' + t.id === sel)
+      .map((t) => ['T:' + t.id, t.name])
+      .concat(C.labelSummary(S, st).map((l) => ['L:' + l.key, l.label + ' (free text)']));
+    if (sel && !all.some(([k]) => k === sel)) all.push([sel, C.keyLabel(st, sel)]);
+    return all.map(([k, l]) => `<option value="${esc(k)}" ${k === sel ? 'selected' : ''}>${esc(l)}</option>`).join('');
+  }
+  function studyEquip(st) {
+    return `<section class="card"><p class="muted">Equipment lanes time a machine like a worker: one tap on a state. Add them on the New job card (or ⋯ More → Add equipment). They export to the <b>Equipment_Log</b> sheet — never to the main labor sheet.</p>
+      <label>Equipment types (one per line)<textarea rows="4" data-chg="studyList" data-f="equipTypes">${esc(st.equipTypes.join('\n'))}</textarea></label></section>
+      <section class="card"><h3>States (buttons on each equipment card)</h3>
+      <p class="muted">“Counts as working” drives the utilization figure (working ÷ all logged time). Renaming a state does not change rows already recorded.</p>
+      ${st.equipStates
+        .map(
+          (x, i) => `<div class="eq-edit"><span class="swatch ${valClass(x.value)}"></span>
+        <input data-chg="eqState" data-i="${i}" data-f="name" value="${esc(x.name)}" aria-label="State name">
+        <select data-chg="eqState" data-i="${i}" data-f="value" aria-label="Value">${['', 'VA', 'NVAN', 'NVA'].map((v) => `<option value="${v}" ${x.value === v ? 'selected' : ''}>${v || '—'}</option>`).join('')}</select>
+        <select data-chg="eqState" data-i="${i}" data-f="kind" aria-label="Counts as">${Object.entries(EQ_KIND).map(([k, l]) => `<option value="${k}" ${x.kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <button class="icon small" data-act="eqStateDel" data-i="${i}" aria-label="Delete" ${st.equipStates.length < 2 ? 'disabled' : ''}>✕</button></div>`
+        )
+        .join('')}
+      <button class="btn small" data-act="eqStateAdd">+ State</button></section>`;
+  }
+  function studyRoutines(st) {
+    const srcOpts = [];
+    S.jobs
+      .filter((j) => j.studyId === st.id)
+      .sort((a, b) => b.num - a.num)
+      .forEach((j) =>
+        C.workerLanes(j).forEach((l) => {
+          const n = C.collapseKeys(C.laneRows(S, j.id, l.id)).length;
+          if (n >= 2) srcOpts.push(`<option value="${j.id}|${l.id}">${esc(j.code)} ${esc(j.date)} · ${esc(l.role)}${l.name ? ' ' + esc(l.name) : ''} (${n} steps)</option>`);
+        })
+      );
+    let h = `<section class="card"><p class="muted">A routine is a known order of steps (e.g., “Standard riser change”). Pick it on the New job card: each worker shows “step 4 of 9” and the next step becomes the NEXT button. It never starts a task by itself.</p>
+      <label>Routine name<input id="rt_name" placeholder="e.g., Standard riser change" autocomplete="off"></label>
+      ${srcOpts.length
+        ? `<label>Copy the steps from a timed worker<select id="rt_src">${srcOpts.join('')}</select></label>
+      <div class="row"><button class="btn primary small" data-act="routineFromJob">Save from this job</button><button class="btn small" data-act="routineNew">Start an empty routine</button></div>`
+        : `<div class="row"><button class="btn small primary" data-act="routineNew">Start an empty routine</button></div><p class="muted">Tip: after timing one good job, come back here to copy its steps in one tap.</p>`}</section>`;
+    st.routines.forEach((r) => {
+      h += `<section class="card"><div class="cat-head"><input class="catname" data-chg="routineName" data-id="${r.id}" value="${esc(r.name)}" aria-label="Routine name">
+        <button class="icon small" data-act="routineDel" data-id="${r.id}" aria-label="Delete routine">✕</button></div>
+        <label>Who follows it<select data-chg="routineRole" data-id="${r.id}"><option value="">Every worker</option>${Array.from(new Set(st.roles.concat(r.role ? [r.role] : [])))
+          .map((x) => `<option ${x === r.role ? 'selected' : ''}>${esc(x)}</option>`)
+          .join('')}</select></label>
+        ${r.steps.length ? `<ol class="steps">${r.steps
+          .map(
+            (k, i) => `<li><span>${esc(C.keyLabel(st, k))}</span>
+          <button class="icon small" data-act="routineStepMove" data-id="${r.id}" data-i="${i}" data-d="-1" ${i === 0 ? 'disabled' : ''} aria-label="Up">↑</button>
+          <button class="icon small" data-act="routineStepMove" data-id="${r.id}" data-i="${i}" data-d="1" ${i === r.steps.length - 1 ? 'disabled' : ''} aria-label="Down">↓</button>
+          <button class="icon small" data-act="routineStepDel" data-id="${r.id}" data-i="${i}" aria-label="Remove">✕</button></li>`
+          )
+          .join('')}</ol>` : '<p class="muted">No steps yet.</p>'}
+        <div class="row"><select id="rs_${r.id}">${keyOptions(st, '')}</select><button class="btn small" data-act="routineStepAdd" data-id="${r.id}">Add step</button></div></section>`;
+    });
+    return h;
+  }
+  function studyChains(st) {
+    const sug = C.suggestChains(S, st);
+    ui.chainSug = sug;
+    const isEqType = (t) => t !== '*crew' && st.equipTypes.includes(t) && !st.roles.includes(t);
+    const targets = [['*crew', 'All other crew']]
+      .concat(st.roles.map((r) => [r, r]))
+      .concat(st.equipTypes.filter((e) => !st.roles.includes(e)).map((e) => [e, '🚜 ' + e]));
+    let h = `<section class="card"><p class="muted">An auto-chain rule starts a task on <b>other</b> workers or equipment the moment you tap a trigger task — e.g., “GLW starts 301 Trench / Dig → Excavator: Working”. Only rules you approve run. Chained rows are marked <b>auto-chain</b>, and Undo removes them together with the tap that caused them.</p>
+      <button class="btn small" data-act="chainAdd">+ Add a rule</button></section>`;
+    if (sug.length) {
+      h += `<section class="card hi"><h3>Suggested from your jobs</h3><p class="muted">Seen at least 3 times and 70% of the time, within 20 seconds.</p>
+        ${sug
+          .map(
+            (x) => `<div class="label-line"><div><b>${esc(C.chainText(st, x))}</b><div class="muted">${x.n} of ${x.of} times</div></div>
+          <div class="row"><button class="btn small primary" data-act="chainApprove" data-sig="${esc(x.sig)}">Approve</button><button class="btn small" data-act="chainDismiss" data-sig="${esc(x.sig)}">Dismiss</button></div></div>`
+          )
+          .join('')}</section>`;
+    }
+    st.chains.forEach((r) => {
+      const eqT = isEqType(r.targetRole);
+      const doOpts = eqT
+        ? st.equipStates
+            .map((x) => ['E:' + x.name, x.name])
+            .concat(r.doKey && r.doKey.startsWith('E:') && !st.equipStates.some((x) => 'E:' + x.name === r.doKey) ? [[r.doKey, r.doKey.slice(2)]] : [])
+            .map(([k, l]) => `<option value="${esc(k)}" ${k === r.doKey ? 'selected' : ''}>${esc(l)}</option>`)
+            .join('')
+        : keyOptions(st, r.doKey);
+      h += `<section class="card rem-edit ${r.on ? '' : 'off'}"><div class="row between"><label class="check"><input type="checkbox" data-chg="chainField" data-id="${r.id}" data-f="on" ${r.on ? 'checked' : ''}><b>${esc(C.chainText(st, r))}</b></label>
+        <button class="icon small" data-act="chainDel" data-id="${r.id}" aria-label="Delete">✕</button></div>
+        <div class="two"><label>When<select data-chg="chainField" data-id="${r.id}" data-f="role"><option value="">Any worker</option>${Array.from(new Set(st.roles.concat(r.role ? [r.role] : [])))
+          .map((x) => `<option ${x === r.role ? 'selected' : ''}>${esc(x)}</option>`)
+          .join('')}</select></label>
+        <label>…<select data-chg="chainField" data-id="${r.id}" data-f="when"><option value="starts" ${r.when !== 'ends' ? 'selected' : ''}>starts</option><option value="ends" ${r.when === 'ends' ? 'selected' : ''}>finishes</option></select></label></div>
+        <label>Task<select data-chg="chainField" data-id="${r.id}" data-f="key"><option value="">Choose…</option>${keyOptions(st, r.key)}</select></label>
+        <div class="two"><label>Then<select data-chg="chainField" data-id="${r.id}" data-f="targetRole">${targets.map(([k, l]) => `<option value="${esc(k)}" ${k === r.targetRole ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
+        <label>starts<select data-chg="chainField" data-id="${r.id}" data-f="doKey"><option value="">Choose…</option>${doOpts}</select></label></div>
+        ${!r.key || !r.doKey ? '<p class="muted">Pick both tasks, or this rule never runs.</p>' : ''}</section>`;
+    });
+    return h;
+  }
   function studyPackTab(st) {
     return `<section class="card"><h3>Study pack file</h3>
       <p>One small file with this study’s task list, lists, settings and export profiles. Share it through OneDrive or Teams so every observer uses the same codes. <b>Job data is not included.</b></p>
@@ -1267,7 +1476,7 @@
       <div class="row"><select data-chg="pickProfile">${st.profiles.map((p) => `<option value="${p.id}" ${p.id === profile.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
       <button class="btn small" data-act="go" data-to="profile">Choose columns…</button></div>
       <p class="muted">Main sheet <b>${esc(profile.sheetName)}</b>: ${profile.cols.map((c) => esc(c.header)).join(' | ')}</p>
-      <p class="muted">Always included too: Jobs, Row_Extras, Notes_Log, Raw_Event_Log, Mobile_Text, Export_Info.</p></section>`;
+      <p class="muted">Always included too: Jobs, Row_Extras, Equipment_Log, Media_Index, Notes_Log, Raw_Event_Log, Mobile_Text, Export_Info.</p></section>`;
 
     const issues = sel.length ? C.checkJobs(S, st, sel) : [];
     ui.lastIssues = issues;
@@ -1407,6 +1616,11 @@
       <li><b>Talk to IE</b> marks time the crew spends talking to you so it’s excluded. Tap ↩ Back when they’re done.</li>
       <li><b>End job</b>, then <b>Export</b>. The check step suggests fixes for tiny rows, small gaps and overlaps. Save the Excel file to OneDrive or Teams.</li>
       <li>After a day or two in open mode, build the task list in <b>Study setup</b> and <b>Re-code</b> the early steps in one tap each.</li></ol></section>
+      <section class="card"><h3>New in v0.3</h3><ul>
+      <li><b>⟳ Lap</b> for repeated steps (one fitting, one sheet). Turn it on per task in Study setup → Task list (or for every task in Lists &amp; settings). Each lap is its own row; the card shows count, average, best and worst.</li>
+      <li><b>🚜 Equipment lanes</b>: add an excavator, vac truck or dump truck on the New job card. Tap Working / Idle / Travelling on its card. Exported to Equipment_Log, not the labor sheet.</li>
+      <li><b>Routines</b>: save a known order of steps (Study setup → Routines, or copy it from a timed job). Pick it on the New job card to see “step 4 of 9” and get the next step on NEXT.</li>
+      <li><b>Auto-chain</b>: approve a rule such as “GLW starts 301 Dig → Excavator: Working” (Study setup → Auto-chain). The app suggests rules it sees in your jobs. Undo removes chained rows too.</li></ul></section>
       <section class="card"><h3>New in v0.2</h3><ul>
       <li><b>📷 Photo / 🎤 Voice</b> on the job screen (🎥 Video in ⋯ More). Each file is named like JOB03_Photo04 and linked to the worker and task running at that moment.</li>
       <li><b>Reminders</b> pop up while the app is open: job-start checklist, “what are they waiting on?”, “still on the same task?”, and photo prompts you set per task (Study setup → Reminders).</li>
@@ -1533,13 +1747,13 @@
       save();
       go('live', { jobId: j.id });
     },
-    deleteJob: (el) => {
+    deleteJob: async (el) => {
       const j = getJob(el.dataset.job);
       if (!j) return;
       const warn = j.exportedAt ? '' : '\n\nThis job has NOT been exported.';
       if (!confirm('Delete ' + j.code + ' and all its rows from this phone?' + warn)) return;
       if (!j.exportedAt && !confirm('Are you sure? This cannot be undone (unless you have a backup).')) return;
-      deleteJobMedia([j.id]);
+      await deleteJobMedia([j.id]);
       S.rows = S.rows.filter((r) => r.jobId !== j.id);
       S.notes = S.notes.filter((n) => n.jobId !== j.id);
       S.jobs = S.jobs.filter((x) => x.id !== j.id);
@@ -1568,12 +1782,14 @@
       }
       const job = C.createJob(S, {
         studyId: st.id, date: v('j_date') || C.ymd(), observer, location: v('j_loc').trim(), wo: v('j_wo').trim(), op: v('j_op').trim(),
-        jobType: v('j_type'), area: v('j_area').trim(), lanes: ui.draftLanes,
+        jobType: v('j_type'), area: v('j_area').trim(), lanes: ui.draftLanes, equip: ui.draftEquip || [],
+        routineId: (ui.draftJob && ui.draftJob.routineId) || null,
       });
       if (ui.draftJob && ui.draftJob.gps) job.gps = ui.draftJob.gps;
       if (ui.draftJob && ui.draftJob.conditions) job.conditions = ui.draftJob.conditions.slice();
       rulesFor(st, 'jobStart').forEach((r) => queueReminder(r, job, null, null));
       ui.draftLanes = null;
+      ui.draftEquip = null;
       ui.draftJob = null;
       ui.selLane[job.id] = job.lanes[0].id;
       save();
@@ -1614,7 +1830,7 @@
     },
     undo: () => {
       if (!ui.undo) return;
-      (ui.undo.crewIds || []).slice().reverse().forEach((id) => C.undoStart(S, id));
+      (ui.undo.crewIds || []).concat(ui.undo.chainIds || []).reverse().forEach((id) => C.undoStart(S, id));
       C.undoStart(S, ui.undo.rowId);
       ui.undo = null;
       save();
@@ -1706,6 +1922,7 @@
       const job = getJob(view.jobId);
       const st = C.study(S, job.studyId);
       const laneId = ui.selLane[job.id];
+      if ((job.lanes.find((l) => l.id === laneId) || {}).kind === 'equip') return toast('Talk to IE is for workers. Tap a worker card first.');
       const cur = C.openRow(S, job.id, laneId);
       const spec = cur ? (cur.taskId ? { taskId: cur.taskId } : { label: cur.label }) : { label: 'Talking to IE' };
       doStart(job, laneId, spec, 'talk', { allowSame: true, excl: st.talkReason, desc: 'Talking to IE' });
@@ -1730,7 +1947,7 @@
     addWorker: () => {
       const job = getJob(view.jobId);
       const st = C.study(S, job.studyId);
-      if (job.lanes.length >= 5) return;
+      if (C.workerLanes(job).length >= 5) return;
       openModal(`<h2>Add a worker</h2><label>Role<select id="w_role">${st.roles.map((r) => `<option>${esc(r)}</option>`).join('')}</select></label>
         <label>Name (optional)<input id="w_name" autocomplete="off"></label><label class="check"><input type="checkbox" id="w_ref">Reference only (not studied)</label>
         <div class="row"><button class="btn primary" data-act="addWorkerGo">Add</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
@@ -1749,9 +1966,9 @@
       const st = C.study(S, job.studyId);
       const lane = job.lanes.find((l) => l.id === el.dataset.lane);
       openModal(`<h2>${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''}</h2>
-        <div class="two"><label>Role<select id="lm_role">${Array.from(new Set(st.roles.concat([lane.role]))).map((r) => `<option ${r === lane.role ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select></label>
+        <div class="two"><label>${lane.kind === 'equip' ? 'Type' : 'Role'}<select id="lm_role">${Array.from(new Set((lane.kind === 'equip' ? st.equipTypes : st.roles).concat([lane.role]))).map((r) => `<option ${r === lane.role ? 'selected' : ''}>${esc(r)}</option>`).join('')}</select></label>
         <label>Name (optional)<input id="lm_name" value="${esc(lane.name)}" autocomplete="off"></label></div>
-        <label class="check"><input type="checkbox" id="lm_ref" ${lane.ref ? 'checked' : ''}>Reference only (not studied)</label>
+        ${lane.kind === 'equip' ? '<input type="checkbox" id="lm_ref" hidden>' : `<label class="check"><input type="checkbox" id="lm_ref" ${lane.ref ? 'checked' : ''}>Reference only (not studied)</label>`}
         <div class="row"><button class="btn primary" data-act="laneSave" data-lane="${lane.id}">Save</button>
         <button class="btn" data-act="laneStop" data-lane="${lane.id}">Stop timing this worker</button><button class="btn" data-act="closeModal">Cancel</button></div>
         <p class="muted">Stop = the worker left the job. Tap any task later to start them again.</p>`);
@@ -1827,14 +2044,15 @@
       if (end != null && end < start) end += 86400000; // crossed midnight
       if (end != null && end - start > 86400000) return alert('End must be after start.');
       if (end == null && (isNew || job.status !== 'active')) return alert('Please enter an end time.');
-      const taskId = v('f_task') || null;
-      const label = v('f_label').trim();
+      const stateEl = document.getElementById('f_state');
+      const taskId = stateEl ? null : v('f_task') || null;
+      const label = stateEl ? stateEl.value : v('f_label').trim();
       if (!taskId && !label) return alert('Choose a task or type a label.');
       const changes = { taskId, label, start, end, desc: v('f_desc').trim(), note: v('f_note').trim(), value: v('f_value') || null, excl: v('f_excl'), waitReason: v('f_wait') };
       rememberPhrase(changes.desc);
       if (isNew) {
         const nr = Object.assign(
-          { id: C.uid('r'), jobId: job.id, studyId: job.studyId, laneId: el.dataset.lane, method: 'added in edit', edited: 'added later', auto: [], deleted: null, reminders: [] },
+          { id: C.uid('r'), jobId: job.id, studyId: job.studyId, laneId: el.dataset.lane, method: 'added in edit', edited: 'added later', auto: [], deleted: null, reminders: [], equip: !!stateEl },
           changes
         );
         S.rows.push(nr);
@@ -2019,12 +2237,13 @@
         render();
       });
     },
-    deleteStudy: () => {
+    deleteStudy: async () => {
       const st = C.study(S);
       const jobs = S.jobs.filter((j) => j.studyId === st.id);
       if (!confirm(`Delete study “${st.name}”${jobs.length ? ' and its ' + jobs.length + ' jobs' : ''} from this phone?`)) return;
       if (jobs.some((j) => !j.exportedAt) && !confirm('Some jobs are not exported. Delete anyway?')) return;
       const ids = new Set(jobs.map((j) => j.id));
+      await deleteJobMedia(Array.from(ids));
       S.rows = S.rows.filter((r) => !ids.has(r.jobId));
       S.notes = S.notes.filter((n) => !ids.has(n.jobId));
       S.jobs = S.jobs.filter((j) => !ids.has(j.id));
@@ -2216,6 +2435,181 @@
       save();
       go('home');
     },
+    // ===== v0.3 actions =====
+    lap: (el) => {
+      const job = getJob(view.jobId);
+      const res = C.lapTask(S, job, el.dataset.lane);
+      if (!res || !res.row) return;
+      ui.selLane[job.id] = el.dataset.lane;
+      ui.undo = { rowId: res.row.id, until: Date.now() + 5000, jobId: job.id, crewIds: [], chainIds: [] };
+      save();
+      render();
+      feedback(el.dataset.lane);
+    },
+    equipState: (el) => {
+      const job = getJob(view.jobId);
+      doStart(job, el.dataset.lane, { label: el.dataset.v }, 'state');
+    },
+    addEquip: () => {
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      openModal(`<h2>Add equipment</h2><label>Type<select id="e_type">${st.equipTypes.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
+        <label>Unit # / name (optional)<input id="e_name" autocomplete="off"></label>
+        <div class="row"><button class="btn primary" data-act="addEquipGo">Add</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+    },
+    addEquipGo: () => {
+      const job = getJob(view.jobId);
+      const lane = C.addLane(S, job, document.getElementById('e_type').value, document.getElementById('e_name').value.trim(), false, 'equip');
+      if (lane) ui.selLane[job.id] = lane.id;
+      save();
+      closeModal();
+      render();
+    },
+    routinePick: () => {
+      const job = getJob(view.jobId);
+      const st = C.study(S, job.studyId);
+      openModal(`<h2>Routine for ${esc(job.code)}</h2>${st.routines.length ? '' : '<p class="muted">No routines yet. Build one in Study setup → Routines.</p>'}
+        <div class="col">${[{ id: '', name: 'None', steps: null }].concat(st.routines)
+          .map((r) => `<button class="btn block ${r.id === (job.routineId || '') ? 'primary' : ''}" data-act="routineSet" data-id="${r.id}">${esc(r.name)}${r.steps ? ' · ' + r.steps.length + ' steps' : ''}</button>`)
+          .join('')}</div><button class="btn block" data-act="closeModal">Close</button>`);
+    },
+    routineSet: (el) => {
+      const job = getJob(view.jobId);
+      const before = job.routineId;
+      job.routineId = el.dataset.id || null;
+      C.log(S, 'job.routine', { studyId: job.studyId, jobId: job.id, before, after: job.routineId });
+      save();
+      closeModal();
+      render();
+    },
+    draftEqAdd: () => {
+      if (ui.draftEquip.length < 3) ui.draftEquip.push({ type: C.study(S).equipTypes[0] || 'Equipment', name: '' });
+      render();
+    },
+    draftEqDel: (el) => {
+      ui.draftEquip.splice(+el.dataset.i, 1);
+      render();
+    },
+    taskLap: (el) => {
+      const st = C.study(S);
+      const t = C.taskById(st, el.dataset.id);
+      t.lap = !t.lap;
+      markPackDirty(st);
+      save();
+      render();
+    },
+    eqStateAdd: () => {
+      const st = C.study(S);
+      st.equipStates.push({ name: 'New state', value: '', kind: 'working' });
+      markPackDirty(st);
+      save();
+      render();
+    },
+    eqStateDel: (el) => {
+      const st = C.study(S);
+      if (st.equipStates.length < 2) return;
+      st.equipStates.splice(+el.dataset.i, 1);
+      markPackDirty(st);
+      save();
+      render();
+    },
+    routineNew: () => {
+      const st = C.study(S);
+      const name = (document.getElementById('rt_name') || {}).value || '';
+      const r = { id: C.uid('rt'), name: name.trim() || 'New routine', role: '', steps: [] };
+      st.routines.push(r);
+      markPackDirty(st);
+      C.log(S, 'routine.create', { studyId: st.id, routine: C.clone(r), from: 'empty' });
+      save();
+      render();
+    },
+    routineFromJob: () => {
+      const st = C.study(S);
+      const [jobId, laneId] = String(document.getElementById('rt_src').value).split('|');
+      const job = getJob(jobId);
+      if (!job) return;
+      const name = document.getElementById('rt_name').value.trim();
+      const r = C.routineFromLane(S, st, job, laneId, name);
+      markPackDirty(st);
+      save();
+      render();
+      toast(`Saved “${r.name}” with ${r.steps.length} steps. Remove any one-off steps below.`, 4000);
+    },
+    routineDel: (el) => {
+      const st = C.study(S);
+      const r = C.routineById(st, el.dataset.id);
+      if (!r || !confirm('Delete the routine “' + r.name + '”? Timed rows are not changed.')) return;
+      st.routines = st.routines.filter((x) => x.id !== r.id);
+      C.log(S, 'routine.delete', { studyId: st.id, routine: C.clone(r) });
+      markPackDirty(st);
+      save();
+      render();
+    },
+    routineStepAdd: (el) => {
+      const st = C.study(S);
+      const r = C.routineById(st, el.dataset.id);
+      const k = (document.getElementById('rs_' + r.id) || {}).value;
+      if (!k) return;
+      r.steps.push(k);
+      markPackDirty(st);
+      save();
+      render();
+    },
+    routineStepMove: (el) => {
+      const st = C.study(S);
+      const r = C.routineById(st, el.dataset.id);
+      const i = +el.dataset.i;
+      const j = i + +el.dataset.d;
+      if (j < 0 || j >= r.steps.length) return;
+      [r.steps[i], r.steps[j]] = [r.steps[j], r.steps[i]];
+      markPackDirty(st);
+      save();
+      render();
+    },
+    routineStepDel: (el) => {
+      const st = C.study(S);
+      const r = C.routineById(st, el.dataset.id);
+      r.steps.splice(+el.dataset.i, 1);
+      markPackDirty(st);
+      save();
+      render();
+    },
+    chainAdd: () => {
+      const st = C.study(S);
+      st.chains.push({ id: C.uid('ch'), on: true, role: st.roles[0] || '', when: 'starts', key: '', targetRole: '*crew', doKey: '' });
+      markPackDirty(st);
+      save();
+      render();
+    },
+    chainDel: (el) => {
+      const st = C.study(S);
+      const r = st.chains.find((x) => x.id === el.dataset.id);
+      if (!r || !confirm('Delete this auto-chain rule?')) return;
+      st.chains = st.chains.filter((x) => x.id !== r.id);
+      C.log(S, 'chain.delete', { studyId: st.id, rule: C.clone(r), text: C.chainText(st, r) });
+      markPackDirty(st);
+      save();
+      render();
+    },
+    chainApprove: (el) => {
+      const st = C.study(S);
+      const x = (ui.chainSug || []).find((y) => y.sig === el.dataset.sig);
+      if (!x) return;
+      const r = { id: C.uid('ch'), on: true, role: x.role, when: x.when, key: x.key, targetRole: x.targetRole, doKey: x.doKey };
+      st.chains.push(r);
+      C.log(S, 'chain.approve', { studyId: st.id, rule: C.clone(r), text: C.chainText(st, r), seen: x.n + ' of ' + x.of });
+      markPackDirty(st);
+      save();
+      render();
+      toast('Rule approved. It runs from the next tap.');
+    },
+    chainDismiss: (el) => {
+      const st = C.study(S);
+      st.chainDismissed.push(el.dataset.sig);
+      markPackDirty(st);
+      save();
+      render();
+    },
     // ===== Phase 2 actions =====
     photo: () => {
       const job = getJob(view.jobId);
@@ -2251,7 +2645,9 @@
         <button class="tile" data-act="details"><span>✎</span>Details<small>description · value · wait reason</small></button>
         <button class="tile" data-act="${job.paused ? 'resume' : 'pause'}"><span>${job.paused ? '▶' : '⏸'}</span>${job.paused ? 'Resume all' : 'Pause all'}<small>lunch · observer break</small></button>
         <button class="tile" data-act="lock"><span>🔒</span>Pocket lock</button>
-        <button class="tile" data-act="addWorker" ${job.lanes.length >= 5 ? 'disabled' : ''}><span>＋</span>Add worker</button>
+        <button class="tile" data-act="addWorker" ${C.workerLanes(job).length >= 5 ? 'disabled' : ''}><span>＋</span>Add worker</button>
+          <button class="tile" data-act="addEquip" ${job.lanes.filter((l) => l.kind === 'equip').length >= 3 ? 'disabled' : ''}><span>🚜</span>Add equipment</button>
+          <button class="tile" data-act="routinePick"><span>☷</span>Routine<small>${esc((C.routineById(C.study(S, job.studyId), job.routineId) || {}).name || 'none')}</small></button>
         <button class="tile" data-act="go" data-to="edit" data-job="${job.id}"><span>⏲</span>Edit timeline</button>
         <button class="tile" data-act="gps" data-job="${job.id}"><span>📍</span>${job.gps ? 'Update GPS' : 'Capture GPS'}</button>
         <button class="tile" data-act="briefing"><span>🛈</span>Crew briefing</button>
@@ -2624,6 +3020,60 @@
     draftRole: (el) => (ui.draftLanes[+el.dataset.i].role = el.value),
     draftName: (el) => (ui.draftLanes[+el.dataset.i].name = el.value),
     draftRef: (el) => (ui.draftLanes[+el.dataset.i].ref = el.checked),
+    draftEqType: (el) => (ui.draftEquip[+el.dataset.i].type = el.value),
+    draftEqName: (el) => (ui.draftEquip[+el.dataset.i].name = el.value),
+    studyBool: (el) => {
+      const st = C.study(S);
+      st[el.dataset.f] = el.checked;
+      markPackDirty(st);
+      save();
+    },
+    eqState: (el) => {
+      const st = C.study(S);
+      const x = st.equipStates[+el.dataset.i];
+      if (!x) return;
+      const f = el.dataset.f;
+      const v = el.value.trim();
+      if (f === 'name' && !v) return render();
+      if (f === 'name' && st.equipStates.some((y, k) => k !== +el.dataset.i && C.normLabel(y.name) === C.normLabel(v))) {
+        alert('That state already exists.');
+        return render();
+      }
+      x[f] = v;
+      markPackDirty(st);
+      save();
+      if (f !== 'name') render();
+    },
+    routineName: (el) => {
+      const st = C.study(S);
+      const r = C.routineById(st, el.dataset.id);
+      if (r && el.value.trim()) r.name = el.value.trim();
+      markPackDirty(st);
+      save();
+    },
+    routineRole: (el) => {
+      const st = C.study(S);
+      const r = C.routineById(st, el.dataset.id);
+      if (r) r.role = el.value;
+      markPackDirty(st);
+      save();
+    },
+    chainField: (el) => {
+      const st = C.study(S);
+      const r = st.chains.find((x) => x.id === el.dataset.id);
+      if (!r) return;
+      const f = el.dataset.f;
+      const isEqT = (t) => t !== '*crew' && st.equipTypes.includes(t) && !st.roles.includes(t);
+      if (f === 'on') r.on = el.checked;
+      else if (f === 'targetRole') {
+        if (isEqT(el.value) !== isEqT(r.targetRole)) r.doKey = '';
+        r.targetRole = el.value;
+      } else r[f] = el.value;
+      C.log(S, 'chain.edit', { studyId: st.id, ruleId: r.id, field: f, after: f === 'on' ? r.on : el.value });
+      markPackDirty(st);
+      save();
+      render();
+    },
     jobField: (el) => {
       const job = getJob(view.jobId);
       const before = job[el.dataset.f];
@@ -2668,6 +3118,7 @@
       st[el.dataset.f] = Array.from(new Set(el.value.split('\n').map((s) => s.trim()).filter(Boolean)));
       if (el.dataset.f === 'roles' && !st.roles.length) st.roles = ['Worker'];
       if (el.dataset.f === 'jobTypes' && !st.jobTypes.length) st.jobTypes = ['Standard'];
+      if (el.dataset.f === 'equipTypes' && !st.equipTypes.length) st.equipTypes = ['Equipment'];
       markPackDirty(st);
       save();
     },
@@ -2826,7 +3277,18 @@
     await Store.init();
     const loaded = await Store.read();
     if (loaded) S = Object.assign(C.emptyState(), loaded);
+    if (loaded && loaded.appVersion && loaded.appVersion !== VERSION && Store.db) {
+      // one on-phone backup of the data exactly as the older version left it (Backup & restore → On-phone auto-backups)
+      try {
+        await Store.putSnap(C.ymd() + ' ' + C.fmtClock(Date.now()) + ' · before v' + VERSION + ' update (from v' + loaded.appVersion + ')', JSON.stringify(loaded));
+      } catch (e) { /* ignore */ }
+      ui.upgradedFrom = loaded.appVersion;
+    }
     C.upgradeState(S);
+    if (ui.upgradedFrom) {
+      C.log(S, 'app.update', { from: ui.upgradedFrom, to: VERSION });
+      save();
+    }
     if (!S.legacyImported) {
       try { ui.legacy = await readLegacy(); } catch (e) { ui.legacy = null; }
     }
@@ -2835,7 +3297,8 @@
     view = active ? { name: 'live', jobId: active.id } : { name: 'home' };
     render();
     const unexp = S.jobs.filter((j) => j.status === 'ended' && !j.exportedAt).length;
-    if (unexp) toast(`${unexp} finished job${unexp > 1 ? 's' : ''} not exported yet.`, 3500);
+    if (ui.upgradedFrom) toast(`Updated to v${VERSION}. Your v${ui.upgradedFrom} data was backed up on the phone first.`, 5000);
+    else if (unexp) toast(`${unexp} finished job${unexp > 1 ? 's' : ''} not exported yet.`, 3500);
     registerSW();
   }
   init();

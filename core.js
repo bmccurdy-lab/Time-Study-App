@@ -1,6 +1,7 @@
 /*!
  * Time Study Field App — core.js
- * Version 0.2.0 · 2026-12-18 · Phase 2 build (field-ready)
+ * Version 0.3.0 · 2026-12-22 · v0.3 build (lap timer, equipment lanes, saved routines, auto-chain)
+ * Built on 0.2.0 · 2026-12-18 (Phase 2, field-ready). Data from 0.2 upgrades in place; nothing is removed.
  * The "brain" of the app with no screen code: data model, timing math,
  * NEXT prediction, cycle numbering, export check + auto-tidy, export builder.
  * Kept separate so it can be tested on a laptop without a phone.
@@ -8,8 +9,8 @@
 (function (root) {
   'use strict';
 
-  const APP_VERSION = '0.2.0';
-  const SCHEMA = 2;
+  const APP_VERSION = '0.3.0';
+  const SCHEMA = 3;
   const VALUES = ['VA', 'NVAN', 'NVA'];
   const DAY_MS = 86400000;
 
@@ -120,6 +121,13 @@
       issueTags: DEFAULT_LISTS.issueTags.slice(),
       conditions: DEFAULT_LISTS.conditions.slice(),
       reminders: defaultReminders(),
+      // v0.3
+      equipTypes: DEFAULT_LISTS.equipTypes.slice(),
+      equipStates: clone(DEFAULT_EQUIP_STATES),
+      routines: [],
+      chains: [],
+      chainDismissed: [],
+      lapAll: false,
     };
   }
 
@@ -129,7 +137,17 @@
     outcomes: ['Completed', 'Already done on arrival', "Couldn't complete", 'Partial', 'Pulled to emergency', 'Rescheduled'],
     issueTags: ['No site check', 'Waited on 3rd party', 'Material missing', 'Shared gas/electric stand', 'Equipment', 'Customer not home', 'Locates missing', 'Paperwork / system'],
     conditions: ['Rain', 'Snow', 'Heat', 'Cold', 'Frozen ground', 'Clay', 'Sand', 'Rock', 'Concrete / blacktop', 'Tight site'],
+    equipTypes: ['Excavator', 'Vac truck', 'Dump truck', 'Other equipment'],
   };
+  // v0.3 equipment lanes (F2). kind: working = counts as "in use" · idle · travel · down
+  const DEFAULT_EQUIP_STATES = [
+    { name: 'Working', value: 'VA', kind: 'working' },
+    { name: 'Idle / waiting', value: 'NVA', kind: 'idle' },
+    { name: 'Travelling', value: 'NVAN', kind: 'travel' },
+    { name: 'Loading / unloading', value: 'NVAN', kind: 'working' },
+    { name: 'Down / repair', value: 'NVA', kind: 'down' },
+  ];
+  const EQUIP_KINDS = ['working', 'idle', 'travel', 'down'];
   // when: jobStart | taskStart | taskEnd | waitOver | noTap | every
   // ask:  checklist | photo | waitReason | confirm | backup
   function defaultReminders() {
@@ -147,6 +165,20 @@
     });
     if (!Array.isArray(st.reminders)) st.reminders = defaultReminders();
     if (!st.tidy) st.tidy = { tinySec: 3, gapFillSec: 120, longMin: 90 };
+    if (!Array.isArray(st.equipTypes) || !st.equipTypes.length) st.equipTypes = DEFAULT_LISTS.equipTypes.slice();
+    if (!Array.isArray(st.equipStates) || !st.equipStates.length) st.equipStates = clone(DEFAULT_EQUIP_STATES);
+    st.equipStates.forEach((x) => {
+      if (!EQUIP_KINDS.includes(x.kind)) x.kind = 'working';
+      if (x.value == null) x.value = '';
+    });
+    if (!Array.isArray(st.routines)) st.routines = [];
+    st.routines.forEach((r) => {
+      if (!Array.isArray(r.steps)) r.steps = [];
+      if (r.role == null) r.role = '';
+    });
+    if (!Array.isArray(st.chains)) st.chains = [];
+    if (!Array.isArray(st.chainDismissed)) st.chainDismissed = [];
+    if (st.lapAll == null) st.lapAll = false;
     return st;
   }
   function upgradeJob(job) {
@@ -158,6 +190,10 @@
     if (!Array.isArray(job.pauses)) job.pauses = [];
     if (job.paused === undefined) job.paused = null;
     if (job.wrapDone === undefined) job.wrapDone = job.status === 'ended';
+    if (job.routineId === undefined) job.routineId = null;
+    (job.lanes || []).forEach((l) => {
+      if (!l.kind) l.kind = 'worker';
+    });
     return job;
   }
   /** Bring data saved by an older version up to this version (never removes anything). */
@@ -172,6 +208,11 @@
     state.rows.forEach((r) => {
       if (!Array.isArray(r.reminders)) r.reminders = [];
       if (r.waitReason === undefined) r.waitReason = '';
+      if (r.equip === undefined) {
+        const job = state.jobs.find((j) => j.id === r.jobId);
+        const lane = job && job.lanes.find((l) => l.id === r.laneId);
+        r.equip = !!(lane && lane.kind === 'equip');
+      }
     });
     if ((state.schema || 1) < SCHEMA) state.migratedFrom = state.migratedFrom || 'v' + (state.appVersion || '0.1.0');
     state.schema = SCHEMA;
@@ -222,7 +263,22 @@
   function rowValue(st, row) {
     if (row.value) return row.value;
     const t = taskById(st, row.taskId);
-    return t ? t.value || '' : '';
+    if (t) return t.value || '';
+    if (row.equip) {
+      const s = equipState(st, row.label);
+      return s ? s.value || '' : '';
+    }
+    return '';
+  }
+  function equipState(st, name) {
+    return (st.equipStates || []).find((x) => normLabel(x.name) === normLabel(name)) || null;
+  }
+  const isEquip = (lane) => !!(lane && lane.kind === 'equip');
+  function laneTag(lane) {
+    return lane ? (isEquip(lane) ? 'E' : 'W') + lane.n : '';
+  }
+  function workerLanes(job) {
+    return job.lanes.filter((l) => !isEquip(l));
   }
   function rowLabel(st, row) {
     const t = taskById(st, row.taskId);
@@ -237,7 +293,7 @@
       const t = taskById(st, key.slice(2));
       return t ? t.name : '(removed task)';
     }
-    return key.slice(2);
+    return key.slice(2);  // 'L:' free-text label or 'E:' equipment state
   }
 
   // what kind of task is this? (used for metrics and lunch handling)
@@ -278,14 +334,10 @@
       wo: fields.wo || '',
       op: fields.op || '',
       jobType: fields.jobType || '',
-      lanes: (fields.lanes || []).map((l, i) => ({
-        id: uid('w'),
-        n: i + 1,
-        role: l.role || 'Worker',
-        name: l.name || '',
-        ref: !!l.ref,
-        stopped: false,
-      })),
+      lanes: (fields.lanes || [])
+        .map((l, i) => ({ id: uid('w'), n: i + 1, kind: 'worker', role: l.role || 'Worker', name: l.name || '', ref: !!l.ref, stopped: false }))
+        .concat((fields.equip || []).slice(0, 3).map((e, i) => ({ id: uid('w'), n: i + 1, kind: 'equip', role: e.type || 'Equipment', name: e.name || '', ref: false, stopped: false }))),
+      routineId: fields.routineId || null,
       status: 'active',
       created: Date.now(),
       endedAt: null,
@@ -305,15 +357,19 @@
       observer: job.observer,
       jobType: job.jobType,
       area: job.area,
-      lanes: job.lanes.map((l) => ({ role: l.role, name: l.name, ref: l.ref })),
+      lanes: workerLanes(job).map((l) => ({ role: l.role, name: l.name, ref: l.ref })),
+      equip: job.lanes.filter(isEquip).map((l) => ({ type: l.role, name: l.name })),
+      routineId: job.routineId,
     };
     log(state, 'job.start', { studyId: st.id, jobId: job.id, job: clone(job) });
     return job;
   }
 
-  function addLane(state, job, role, name, ref) {
-    if (job.lanes.length >= 5) return null;
-    const lane = { id: uid('w'), n: job.lanes.length + 1, role: role || 'Worker', name: name || '', ref: !!ref, stopped: false };
+  function addLane(state, job, role, name, ref, kind) {
+    kind = kind === 'equip' ? 'equip' : 'worker';
+    const same = job.lanes.filter((l) => (l.kind || 'worker') === kind);
+    if (same.length >= (kind === 'equip' ? 3 : 5)) return null;
+    const lane = { id: uid('w'), n: same.reduce((m, l) => Math.max(m, l.n || 0), 0) + 1, kind, role: role || (kind === 'equip' ? 'Equipment' : 'Worker'), name: name || '', ref: kind === 'equip' ? false : !!ref, stopped: false };
     job.lanes.push(lane);
     log(state, 'lane.add', { studyId: job.studyId, jobId: job.id, laneId: lane.id, lane: clone(lane) });
     return lane;
@@ -356,6 +412,7 @@
       deleted: null,
       waitReason: '',
       reminders: [],
+      equip: isEquip(lane),
     };
     state.rows.push(row);
     if (lane) lane.stopped = false;
@@ -413,10 +470,10 @@
   /** T6: start the same task for every other active worker at the same moment. */
   function applyToCrew(state, job, rowId) {
     const src = state.rows.find((r) => r.id === rowId);
-    if (!src || src.deleted) return [];
+    if (!src || src.deleted || src.equip) return [];
     const made = [];
     job.lanes.forEach((lane) => {
-      if (lane.id === src.laneId || lane.stopped) return;
+      if (lane.id === src.laneId || lane.stopped || isEquip(lane)) return;
       if (job.paused) return;
       const cur = openRow(state, job.id, lane.id);
       if (cur && cur.taskId === src.taskId && normLabel(cur.label) === normLabel(src.label)) return; // already on it
@@ -516,6 +573,7 @@
     const jobs = state.jobs.filter((j) => j.studyId === st.id);
     for (const job of jobs) {
       for (const lane of job.lanes) {
+        if (isEquip(lane)) continue;
         const rows = laneRows(state, job.id, lane.id).filter((r) => !r.excl || r.excl === (st.refReason || ''));
         let prevKey = 'START';
         for (const r of rows) {
@@ -591,7 +649,7 @@
       .filter((j) => j.studyId === st.id)
       .forEach((job) =>
         job.lanes
-          .filter((l) => !l.ref)
+          .filter((l) => !l.ref && !isEquip(l))
           .forEach((lane) => {
             const rows = laneRows(state, job.id, lane.id);
             const first = rows.find((r) => taskKind(st, r) === 'work');
@@ -624,7 +682,7 @@
     state.jobs
       .filter((j) => j.studyId === st.id)
       .forEach((job) =>
-        job.lanes.forEach((lane) => {
+        workerLanes(job).forEach((lane) => {
           const rows = laneRows(state, job.id, lane.id);
           const m = assignCycles(rows, startKey);
           m.forEach((v, k) => all.set(k, v));
@@ -648,8 +706,9 @@
   // ---------- metrics ----------
   function jobMetrics(state, job) {
     const st = study(state, job.studyId);
-    const studied = new Set(job.lanes.filter((l) => !l.ref).map((l) => l.id));
-    const rows = liveRows(state, job.id);
+    const studied = new Set(job.lanes.filter((l) => !l.ref && !isEquip(l)).map((l) => l.id));
+    const equipIds = new Set(job.lanes.filter(isEquip).map((l) => l.id));
+    const rows = liveRows(state, job.id).filter((r) => !equipIds.has(r.laneId));
     const srows = rows.filter((r) => studied.has(r.laneId));
     const now = Date.now();
     let first = Infinity;
@@ -714,6 +773,7 @@
       edited: rows.filter((r) => r.edited).length,
       auto: rows.filter((r) => r.auto && r.auto.length).length,
       dqPct: rows.length ? Math.round((100 * req) / rows.length) : 0,
+      chained: liveRows(state, job.id).filter((r) => r.method === 'auto-chain').length,
     };
   }
 
@@ -760,7 +820,9 @@
                 text: `“${label}” lasted only ${d} s. Check it in Edit (no safe automatic merge).` });
             }
           }
-          if (!r.taskId) {
+          if (isEquip(lane)) {
+            // equipment rows carry a state, not a task code
+          } else if (!r.taskId) {
             add({ jobId: job.id, laneId: lane.id, rowIds: [r.id], type: 'nocode', sev: 'warn', who,
               text: `“${label}” has no task code yet (open-mode step). Use Study setup → Labels & re-code.` });
           } else if (!rowValue(st, r) && !r.excl) {
@@ -793,7 +855,7 @@
             }
           }
           // rows that cross another worker's lunch
-          if (taskKind(st, r) !== 'lunch' && !r.excl) {
+          if (!isEquip(lane) && taskKind(st, r) !== 'lunch' && !r.excl) {
             const L = lunches.find((l) => l.laneId !== r.laneId && r.start < l.start && r.end > l.end);
             if (L && !rows.some((x) => taskKind(st, x) === 'lunch')) {
               add({ jobId: job.id, laneId: lane.id, rowIds: [r.id], type: 'lunch', sev: 'fix', who,
@@ -888,7 +950,7 @@
   function labelSummary(state, st) {
     const map = new Map();
     liveRows(state)
-      .filter((r) => r.studyId === st.id && !r.taskId && r.label)
+      .filter((r) => r.studyId === st.id && !r.taskId && r.label && !r.equip)
       .forEach((r) => {
         const k = normLabel(r.label);
         const e = map.get(k) || { key: k, label: r.label, n: 0, sec: 0 };
@@ -902,7 +964,7 @@
   function recodeLabel(state, st, labelKey, taskId) {
     const ids = [];
     liveRows(state)
-      .filter((r) => r.studyId === st.id && !r.taskId && normLabel(r.label) === labelKey)
+      .filter((r) => r.studyId === st.id && !r.taskId && !r.equip && normLabel(r.label) === labelKey)
       .forEach((r) => {
         r.taskId = taskId;
         ids.push(r.id);
@@ -998,6 +1060,282 @@
     );
   }
 
+  // =====================================================================
+  // v0.3 · A2 lap timer
+  // A lap is a new row of the same task, started with the Lap button, that
+  // begins the instant the previous one ends. Lap numbers are worked out from
+  // the rows (never stored), so Undo, edits and tidy fixes stay correct.
+  // =====================================================================
+  function lapNumbers(rows) {
+    const m = new Map();
+    for (let i = 1; i < rows.length; i++) {
+      const r = rows[i];
+      const p = rows[i - 1];
+      if (r.method === 'lap' && rowKey(r) === rowKey(p) && p.end != null && Math.abs(p.end - r.start) <= 1000) {
+        if (!m.has(p.id)) m.set(p.id, 1);
+        m.set(r.id, m.get(p.id) + 1);
+      }
+    }
+    return m;
+  }
+  function lapStats(rows) {
+    const d = rows.filter((r) => r.end != null).map((r) => durSec(r));
+    if (!d.length) return { n: 0, avg: null, min: null, max: null, total: 0 };
+    const total = d.reduce((a, b) => a + b, 0);
+    return { n: d.length, avg: total / d.length, min: Math.min.apply(null, d), max: Math.max.apply(null, d), total };
+  }
+  /** All lap runs in a job: [{ lane, key, label, rows, stats }] */
+  function lapRuns(state, st, job) {
+    const out = [];
+    workerLanes(job).forEach((lane) => {
+      const rows = laneRows(state, job.id, lane.id);
+      const m = lapNumbers(rows);
+      let run = null;
+      rows.forEach((r) => {
+        const k = m.get(r.id);
+        if (k === 1) {
+          run = { lane, key: rowKey(r), label: rowLabel(st, r), rows: [r] };
+          out.push(run);
+        } else if (k > 1 && run) run.rows.push(r);
+        else run = null;
+      });
+    });
+    out.forEach((x) => (x.stats = lapStats(x.rows)));
+    return out;
+  }
+  /** Lap info for the running task of one worker, or null. */
+  function currentLap(state, st, job, laneId) {
+    const cur = openRow(state, job.id, laneId);
+    if (!cur) return null;
+    const rows = laneRows(state, job.id, laneId);
+    const m = lapNumbers(rows);
+    if (!m.has(cur.id)) return null;
+    const i = rows.indexOf(cur);
+    const run = [];
+    for (let j = i; j >= 0 && m.has(rows[j].id); j--) {
+      run.unshift(rows[j]);
+      if (m.get(rows[j].id) === 1) break;
+    }
+    return Object.assign({ lap: m.get(cur.id) }, lapStats(run));
+  }
+  function lapTask(state, job, laneId) {
+    const cur = openRow(state, job.id, laneId);
+    const lane = job.lanes.find((l) => l.id === laneId);
+    if (!cur || isEquip(lane) || job.paused) return null;
+    return startTask(state, job, laneId, cur.taskId ? { taskId: cur.taskId } : { label: cur.label }, 'lap', { allowSame: true, desc: cur.desc, excl: cur.excl });
+  }
+  function lapText(runs) {
+    return runs
+      .filter((x) => x.stats.n)
+      .map((x) => `${x.lane.role} · ${x.label}: ${x.stats.n} laps, avg ${fmtDur(x.stats.avg)}, best ${fmtDur(x.stats.min)}, worst ${fmtDur(x.stats.max)}`)
+      .join('; ');
+  }
+
+  // =====================================================================
+  // v0.3 · S4 saved routines
+  // A routine is an ordered list of task keys. Each worker lane that follows
+  // it shows "step X of N" and the next step becomes the first NEXT button.
+  // =====================================================================
+  function collapseKeys(rows) {
+    const out = [];
+    rows.forEach((r) => {
+      if (r.method === 'talk') return;
+      const k = rowKey(r);
+      if (out[out.length - 1] !== k) out.push(k);
+    });
+    return out;
+  }
+  function routineById(st, id) {
+    return (st.routines || []).find((r) => r.id === id) || null;
+  }
+  function routineFor(st, job, lane) {
+    if (!job.routineId || !lane || isEquip(lane) || lane.ref) return null;
+    const r = routineById(st, job.routineId);
+    if (!r || !r.steps.length) return null;
+    if (r.role && r.role !== lane.role) return null;
+    return r;
+  }
+  /** { routine, done, n, next, skipped[] } — done = steps reached so far (the running one counts). */
+  function routineProgress(state, st, job, laneId) {
+    const lane = job.lanes.find((l) => l.id === laneId);
+    const r = routineFor(st, job, lane);
+    if (!r) return null;
+    const keys = collapseKeys(laneRows(state, job.id, laneId));
+    const steps = r.steps;
+    let p = 0;
+    const skipped = [];
+    keys.forEach((k) => {
+      if (p < steps.length && k === steps[p]) {
+        p++;
+        return;
+      }
+      // a step done a little out of order: look up to 3 steps ahead and count the jumped ones as skipped
+      for (let j = p + 1; j < Math.min(steps.length, p + 4); j++) {
+        if (steps[j] === k) {
+          for (let x = p; x < j; x++) skipped.push(steps[x]);
+          p = j + 1;
+          return;
+        }
+      }
+    });
+    return { routine: r, done: p, n: steps.length, next: p < steps.length ? steps[p] : null, skipped };
+  }
+  function routineFromLane(state, st, job, laneId, name) {
+    const lane = job.lanes.find((l) => l.id === laneId);
+    const rows = laneRows(state, job.id, laneId).filter((r) => !r.excl || r.excl === (st.refReason || ''));
+    const steps = collapseKeys(rows).slice(0, 40);
+    const r = { id: uid('rt'), name: name || 'Routine from ' + job.code, role: lane ? lane.role : '', steps };
+    st.routines.push(r);
+    log(state, 'routine.create', { studyId: st.id, jobId: job.id, laneId, routine: clone(r), from: 'job' });
+    return r;
+  }
+  function routineText(state, st, job) {
+    return workerLanes(job)
+      .map((lane) => {
+        const p = routineProgress(state, st, job, lane.id);
+        if (!p) return '';
+        return `${lane.role}${lane.name ? ' ' + lane.name : ''} ${p.done}/${p.n}` + (p.skipped.length ? ` (skipped ${p.skipped.map((k) => keyLabel(st, k)).join(', ')})` : '');
+      })
+      .filter(Boolean)
+      .join('; ');
+  }
+
+  // =====================================================================
+  // v0.3 · S7 auto-chain rules
+  // rule = { id, on, role ('' = any worker), when: 'starts'|'ends', key,
+  //          targetRole ('*crew' = all other workers, a role, or an equipment type),
+  //          doKey ('T:task' / 'L:label' for workers, 'E:state' for equipment) }
+  // Only approved rules run. A chain only changes OTHER lanes, never the one tapped,
+  // runs one level deep (no chains of chains) and every row it makes is marked auto.
+  // =====================================================================
+  function chainText(st, r) {
+    const tgt = r.targetRole === '*crew' ? 'all other crew' : r.targetRole || '?';
+    return `${r.role || 'Any worker'} ${r.when === 'ends' ? 'finishes' : 'starts'} ${keyLabel(st, r.key) || '?'} → ${tgt}: ${keyLabel(st, r.doKey) || '?'}`;
+  }
+  function chainSig(r) {
+    return [r.role || '', r.when || 'starts', r.key, r.targetRole, r.doKey].join('\u0001');
+  }
+  function runChains(state, job, row, prev) {
+    const st = study(state, job.studyId);
+    const src = job.lanes.find((l) => l.id === row.laneId);
+    const made = [];
+    const rules = [];
+    if (!st || !src || isEquip(src) || job.paused) return made;
+    (st.chains || []).forEach((rule) => {
+      if (!rule.on || !rule.key || !rule.doKey || !rule.targetRole) return;
+      if (rule.role && rule.role !== src.role) return;
+      const hit = rule.when === 'ends' ? prev && rowKey(prev) === rule.key : rowKey(row) === rule.key;
+      if (!hit) return;
+      job.lanes.forEach((lane) => {
+        if (lane.id === src.id || lane.stopped) return;
+        const eq = isEquip(lane);
+        if (rule.targetRole === '*crew' ? eq : lane.role !== rule.targetRole) return;
+        if (rule.doKey.startsWith('E:') !== eq) return;
+        if (made.some((id) => (state.rows.find((x) => x.id === id) || {}).laneId === lane.id)) return; // one change per lane per tap
+        const spec = rule.doKey.startsWith('T:') ? { taskId: rule.doKey.slice(2) } : { label: rule.doKey.slice(2) };
+        if (spec.taskId && !taskById(st, spec.taskId)) return;
+        const cur = openRow(state, job.id, lane.id);
+        if (cur && (spec.taskId ? cur.taskId === spec.taskId : !cur.taskId && normLabel(cur.label) === normLabel(spec.label))) return;
+        const at = cur ? Math.max(row.start, cur.start + 1000) : row.start;
+        const res = startTask(state, job, lane.id, spec, 'auto-chain', { at, allowSame: true });
+        if (res.row) {
+          res.row.auto = ['auto-chain'];
+          res.row.chainRule = rule.id;
+          made.push(res.row.id);
+          rules.push(rule.id);
+        }
+      });
+    });
+    if (made.length) log(state, 'chain.apply', { studyId: job.studyId, jobId: job.id, laneId: src.id, rowId: row.id, rowIds: made, rules });
+    return made;
+  }
+  /** Rules the data suggests: worker A starts X and, within 20 s, lane B starts Y — at least 3 times and 70% of the time. */
+  function suggestChains(state, st) {
+    const SRC = new Set(['pad', 'next', 'next-alt', 'new']);
+    const TGT = new Set(['pad', 'next', 'next-alt', 'new', 'state', 'crew']);
+    const trig = {};
+    const pair = {};
+    const meta = {};
+    const SEP = '\u0002';
+    state.jobs
+      .filter((j) => j.studyId === st.id)
+      .forEach((job) => {
+        const rows = liveRows(state, job.id);
+        workerLanes(job).forEach((a) => {
+          const others = job.lanes.filter((l) => l.id !== a.id);
+          if (!others.length) return;
+          rows
+            .filter((r) => r.laneId === a.id && SRC.has(r.method) && !r.excl)
+            .forEach((r) => {
+              const tk = a.role + SEP + rowKey(r);
+              trig[tk] = (trig[tk] || 0) + 1;
+              const seen = new Set();
+              others.forEach((b) => {
+                if (seen.has(b.role)) return;
+                const s = rows
+                  .filter((x) => x.laneId === b.id && TGT.has(x.method) && !x.excl && x.start >= r.start - 2000 && x.start <= r.start + 20000)
+                  .sort((x, y) => x.start - y.start)[0];
+                if (!s) return;
+                seen.add(b.role);
+                const doKey = isEquip(b) ? 'E:' + s.label : rowKey(s);
+                const pk = tk + SEP + b.role + SEP + doKey;
+                pair[pk] = (pair[pk] || 0) + 1;
+                meta[pk] = { role: a.role, when: 'starts', key: rowKey(r), targetRole: b.role, doKey, trig: tk };
+              });
+            });
+        });
+      });
+    const have = new Set((st.chains || []).map(chainSig));
+    const dismissed = new Set(st.chainDismissed || []);
+    return Object.keys(pair)
+      .map((pk) => Object.assign({}, meta[pk], { n: pair[pk], of: trig[meta[pk].trig] }))
+      .filter((x) => x.n >= 3 && x.n / x.of >= 0.7)
+      .map((x) => Object.assign(x, { sig: chainSig(x) }))
+      .filter((x) => !have.has(x.sig) && !dismissed.has(x.sig))
+      .sort((a, b) => b.n - a.n)
+      .slice(0, 6);
+  }
+
+  // =====================================================================
+  // v0.3 · F2 equipment lanes
+  // =====================================================================
+  function equipSummary(state, st, job, now) {
+    return job.lanes.filter(isEquip).map((lane) => {
+      let total = 0;
+      let working = 0;
+      let idle = 0;
+      let down = 0;
+      let travel = 0;
+      const by = {};
+      const waitBy = {};
+      laneRows(state, job.id, lane.id).forEach((r) => {
+        const d = durSec(r, now);
+        const s = equipState(st, r.label);
+        const kind = s ? s.kind : /idle|wait/i.test(r.label) ? 'idle' : 'working';
+        total += d;
+        by[r.label] = (by[r.label] || 0) + d;
+        if (kind === 'working') working += d;
+        else if (kind === 'idle') {
+          idle += d;
+          const w = r.waitReason || '(no reason)';
+          waitBy[w] = (waitBy[w] || 0) + d;
+        } else if (kind === 'down') down += d;
+        else travel += d;
+      });
+      return { lane, total, working, idle, down, travel, by, waitBy, usePct: total ? Math.round((1000 * working) / total) / 10 : 0 };
+    });
+  }
+  function equipText(list) {
+    const h = (s) => (Math.round((s / 3600) * 100) / 100).toFixed(2);
+    return list
+      .filter((e) => e.total)
+      .map((e) => {
+        const waits = Object.entries(e.waitBy).map(([k, v]) => k + ' ' + h(v) + ' h').join(', ');
+        return `${e.lane.role}${e.lane.name ? ' ' + e.lane.name : ''}: ${h(e.total)} h logged, ${e.usePct}% working, idle ${h(e.idle)} h${waits ? ' (' + waits + ')' : ''}${e.down ? ', down ' + h(e.down) + ' h' : ''}`;
+      })
+      .join('; ');
+  }
+
   // ---------- export builder (X4) ----------
   const FIELD_GROUPS = ['Template core', 'Job', 'Worker', 'Time detail', 'Traceability'];
   const FIELDS = [
@@ -1026,7 +1364,7 @@
     ['conditions', 'Conditions', 1, 'text', (c) => (c.job.conditions || []).join('; ')],
     ['gpsLat', 'GPS latitude', 1, 'num', (c) => (c.job.gps ? c.job.gps.lat : null)],
     ['gpsLon', 'GPS longitude', 1, 'num', (c) => (c.job.gps ? c.job.gps.lon : null)],
-    ['laneId', 'Worker ID / lane', 2, 'text', (c) => (c.lane ? c.job.code + '-W' + c.lane.n : '')],
+    ['laneId', 'Worker ID / lane', 2, 'text', (c) => (c.lane ? c.job.code + '-' + laneTag(c.lane) : '')],
     ['role', 'Role', 2, 'text', (c) => (c.lane ? c.lane.role : '')],
     ['name', 'Name (optional)', 2, 'text', (c) => (c.lane ? c.lane.name : '')],
     ['refOnly', 'Reference-only flag', 2, 'text', (c) => (c.lane && c.lane.ref ? 'Yes' : '')],
@@ -1035,6 +1373,8 @@
     ['sinceStart', 'Elapsed since job start', 3, 'dur', (c) => (c.metrics.first == null ? null : (secOf(c.row.start) - secOf(c.metrics.first)) / 86400)],
     ['cycle', 'Cycle #', 3, 'num', (c) => c.cycle || null],
     ['waitReason', 'Wait reason', 3, 'text', (c) => c.row.waitReason || ''],
+    ['lap', 'Lap #', 3, 'num', (c) => c.lap || null],
+    ['routine', 'Routine', 1, 'text', (c) => (c.routine ? c.routine.name : '')],
     ['rowId', 'Row ID', 4, 'text', (c) => c.row.id],
     ['edited', 'Edited flag', 4, 'text', (c) => c.row.edited || ''],
     ['auto', 'Auto (assisted change)', 4, 'text', (c) => (c.row.auto || []).join('; ')],
@@ -1078,6 +1418,8 @@
     gpsLon: ['gps long', 'gps lon', 'longitude', 'long', 'lon'],
     waitReason: ['wait reason'],
     media: ['media', 'media links', 'photos'],
+    lap: ['lap', 'lap #', 'lap number'],
+    routine: ['routine'],
   };
   function mediaFor(state, rowId) {
     if (!state || !state.media) return '';
@@ -1102,10 +1444,13 @@
     const jobs = state.jobs.filter((j) => jobIds.includes(j.id)).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.num - b.num));
     jobs.forEach((job) => {
       const metrics = jobMetrics(state, job);
-      job.lanes.forEach((lane) => {
-        laneRows(state, job.id, lane.id).forEach((row) => {
+      workerLanes(job).forEach((lane) => {
+        const rows = laneRows(state, job.id, lane.id);
+        const laps = lapNumbers(rows);
+        const routine = routineFor(st, job, lane);
+        rows.forEach((row) => {
           const task = taskById(st, row.taskId);
-          out.push({ state, st, job, lane, row, task, cat: task ? catById(st, task.catId) : null, metrics, cycle: cyc.map.get(row.id) || null });
+          out.push({ state, st, job, lane, row, task, cat: task ? catById(st, task.catId) : null, metrics, cycle: cyc.map.get(row.id) || null, lap: laps.get(row.id) || null, routine });
         });
       });
     });
@@ -1143,9 +1488,12 @@
         ['Rows', 'num'], ['Edited rows', 'num'], ['Auto-tidied rows', 'num'], ['Data-quality %', 'num'], ['Status', 'text'], ['Study pack', 'text'],
         ['Job outcome', 'text'], ['Issue tags', 'text'], ['Conditions', 'text'], ['Wait hrs by reason', 'text'], ['Paused hrs', 'num2'],
         ['Photos', 'num'], ['Videos', 'num'], ['Voice notes', 'num'], ['GPS latitude', 'num'], ['GPS longitude', 'num'],
+        ['Routine', 'text'], ['Routine progress', 'text'], ['Laps', 'text'], ['Auto-chained rows', 'num'],
+        ['Equipment', 'text'], ['Equipment logged hrs', 'num2'], ['Equipment working hrs', 'num2'], ['Equipment idle + down hrs', 'num2'],
       ].map(([header, type]) => ({ header, type })),
       rows: jobs.map((job) => {
         const m = jobMetrics(state, job);
+        const eq = equipSummary(state, st, job);
         let maxCyc = 0;
         liveRows(state, job.id).forEach((r) => (maxCyc = Math.max(maxCyc, cyc.map.get(r.id) || 0)));
         const r2 = (x) => Math.round(x * 100) / 100;
@@ -1158,6 +1506,9 @@
           job.outcome || '', (job.issues || []).join('; '), (job.conditions || []).join('; '),
           Object.entries(m.waitBy).map(([k, v]) => k + ' ' + r2(H(v))).join('; '), r2(H(m.pauseSec)),
           m.photos, m.videos, m.voices, job.gps ? job.gps.lat : null, job.gps ? job.gps.lon : null,
+          (routineById(st, job.routineId) || {}).name || '', routineText(state, st, job), lapText(lapRuns(state, st, job)), m.chained,
+          equipText(eq), eq.length ? r2(H(eq.reduce((a, e) => a + e.total, 0))) : null, eq.length ? r2(H(eq.reduce((a, e) => a + e.working, 0))) : null,
+          eq.length ? r2(H(eq.reduce((a, e) => a + e.idle + e.down, 0))) : null,
         ];
       }),
     });
@@ -1170,13 +1521,34 @@
         ['Role', 'text'], ['Name', 'text'], ['Reference only', 'text'], ['WO #', 'text'], ['Op', 'text'], ['Cycle #', 'num'], ['Entry method', 'text'],
         ['Edited', 'text'], ['Auto (assisted change)', 'text'], ['Original label', 'text'], ['Duration (s)', 'num'], ['Study pack version', 'text'], ['App version', 'text'],
         ['Wait reason', 'text'], ['Media links', 'text'], ['Reminder responses', 'text'],
+        ['Lap #', 'num'], ['Routine', 'text'], ['Auto-chain rule', 'text'],
       ].map(([header, type]) => ({ header, type })),
       rows: ctxs.map((c, i) => [
-        i + 1, c.row.id, c.job.date + '_' + c.job.code, c.job.code + '-W' + c.lane.n, c.lane.role, c.lane.name, c.lane.ref ? 'Yes' : '',
+        i + 1, c.row.id, c.job.date + '_' + c.job.code, c.job.code + '-' + laneTag(c.lane), c.lane.role, c.lane.name, c.lane.ref ? 'Yes' : '',
         c.job.wo, c.job.op, c.cycle, c.row.method, c.row.edited, (c.row.auto || []).join('; '), c.row.label, c.row.end == null ? null : durSec(c.row),
         st.name + ' v' + (c.job.packVersion || st.packVersion), APP_VERSION,
         c.row.waitReason || '', mediaFor(state, c.row.id), (c.row.reminders || []).map((x) => x.text + ': ' + x.resp).join('; '),
+        c.lap, c.routine ? c.routine.name : '', c.row.chainRule ? chainText(st, (st.chains || []).find((r) => r.id === c.row.chainRule) || { key: '', doKey: '' }) : '',
       ]),
+    });
+    // Equipment_Log — equipment lanes (kept out of the labor sheet so crew labor hours stay correct)
+    const eqRows = [];
+    jobs.forEach((job) =>
+      job.lanes.filter(isEquip).forEach((lane) =>
+        laneRows(state, job.id, lane.id).forEach((r) => {
+          const s = equipState(st, r.label);
+          eqRows.push([job.date + '_' + job.code, excelDateFromYmd(job.date), lane.role, lane.name, job.code + '-' + laneTag(lane), r.label, rowValue(st, r), s ? s.kind : '',
+            excelTime(r.start), excelTime(r.end), r.end == null ? null : durSec(r) / 86400, r.end == null ? null : Math.round((durSec(r) / 60) * 100) / 100,
+            r.waitReason || '', r.desc || '', r.note || '', r.method, (r.auto || []).join('; '), r.edited || '', mediaFor(state, r.id), r.id]);
+        })
+      )
+    );
+    sheets.push({
+      name: 'Equipment_Log',
+      columns: [['Job ID', 'text'], ['Date', 'date'], ['Equipment', 'text'], ['Unit / name', 'text'], ['Equipment ID', 'text'], ['State', 'text'], ['Value', 'text'], ['State type', 'text'],
+        ['Start Time', 'time'], ['End Time', 'time'], ['Duration', 'dur'], ['Duration (min)', 'num2'], ['Wait reason', 'text'], ['Description', 'text'], ['Notes', 'text'],
+        ['Entry method', 'text'], ['Auto', 'text'], ['Edited', 'text'], ['Media links', 'text'], ['Row ID', 'text']].map(([header, type]) => ({ header, type })),
+      rows: eqRows,
     });
 
     // Media_Index — one row per photo / video / voice note
@@ -1225,14 +1597,14 @@
           const { t, type, jobId, laneId, rowId, studyId, ...rest } = e;
           let details = JSON.stringify(rest);
           if (details.length > 32000) details = details.slice(0, 32000) + '…';
-          return [ymd(t) + ' ' + fmtClock(t), type, job ? job.date + '_' + job.code : '', lane ? lane.role + ' (W' + lane.n + ')' : '', rowId || '', details];
+          return [ymd(t) + ' ' + fmtClock(t), type, job ? job.date + '_' + job.code : '', lane ? lane.role + ' (' + laneTag(lane) + ')' : '', rowId || '', details];
         }),
     });
 
     // Mobile_Text — legacy "Task - Time - Notes" lines for today's macro
     const mt = [];
     jobs.forEach((job) =>
-      job.lanes.forEach((lane) => {
+      workerLanes(job).forEach((lane) => {
         const rows = laneRows(state, job.id, lane.id);
         rows.forEach((r, i) => {
           const line = [rowLabel(st, r).replace(/ - /g, ' – '), fmt12(r.start)].concat(r.note ? [r.note.replace(/ - /g, ' – ')] : []).join(' - ');
@@ -1264,6 +1636,8 @@
         ['Row_Extras', 'Line # matches the same row number in the main sheet'],
         ['Raw_Event_Log', 'Every tap, edit, undo and auto-tidy, untouched'],
         ['Media_Index', 'Photos / videos / voice notes. The files are in the matching _media.zip'],
+        ['Equipment_Log', 'Equipment lanes (working / idle / travelling…). Not in the main sheet, so crew labor hours are unchanged'],
+        ['Lap #, Routine, Auto-chain', 'Row_Extras columns. Rows started by an auto-chain rule are marked "auto-chain" in Auto'],
       ],
     });
     return sheets;
@@ -1299,14 +1673,14 @@
   // ---------- study pack (W7) and backup (P4) ----------
   function studyPack(st) {
     const { id, name, packVersion, categories, tasks, observers, roles, exclusions, talkReason, refReason, jobTypes, profiles, activeProfileId, cycleStart, tidy,
-      waitReasons, outcomes, issueTags, conditions, reminders } = st;
+      waitReasons, outcomes, issueTags, conditions, reminders, equipTypes, equipStates, routines, chains, chainDismissed, lapAll } = st;
     return {
       kind: 'time-study-pack',
-      packFormat: 2,
+      packFormat: 3,
       appVersion: APP_VERSION,
       saved: ymd() + ' ' + fmtClock(Date.now()),
       study: clone({ id, name, packVersion, categories, tasks, observers, roles, exclusions, talkReason, refReason, jobTypes, profiles, activeProfileId, cycleStart, tidy,
-        waitReasons, outcomes, issueTags, conditions, reminders }),
+        waitReasons, outcomes, issueTags, conditions, reminders, equipTypes, equipStates, routines, chains, chainDismissed, lapAll }),
     };
   }
 
@@ -1369,6 +1743,11 @@
     studyPack, importPack, backupObject, restoreBackup,
     DEFAULT_LISTS, defaultReminders, upgradeStudy, upgradeJob, upgradeState, applyToCrew, pauseJob, resumeJob, inPause,
     mediaName, nextMediaIndex, liveMedia, mediaFor,
+    // v0.3
+    DEFAULT_EQUIP_STATES, EQUIP_KINDS, equipState, isEquip, laneTag, workerLanes,
+    lapNumbers, lapStats, lapRuns, currentLap, lapTask, lapText,
+    collapseKeys, routineById, routineFor, routineProgress, routineFromLane, routineText,
+    chainText, chainSig, runChains, suggestChains, equipSummary, equipText,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TSCore = api;

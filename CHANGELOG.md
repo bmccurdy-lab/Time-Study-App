@@ -1,5 +1,14 @@
 # Changelog — Time Study Field App
 
+## 0.3.0 — 2026-12-22 (v0.3: lap timer, equipment, routines, auto-chain)
+- ⟳ Lap timer (A2): mark a task "⟳ Lap" in Study setup → Task list (or turn on "Lap on every task"). Each tap logs a new row of the same task; the card shows lap number, count, average, best and worst. Row_Extras gets Lap #; Jobs gets a Laps summary.
+- Equipment lanes (F2): up to 3 per job (New job card or ⋯ More). State buttons on the card (Working, Idle / waiting, Travelling, Loading / unloading, Down / repair — editable per study). Idle asks "what are they waiting on?" like crew waits. New Equipment_Log sheet; equipment never goes to the main labor sheet. Jobs gets equipment hours and % working.
+- Saved routines (S4): build from a timed worker in one tap or step by step. Pick one on the New job card (or ⋯ More → Routine). Workers show "step X of N"; the next step becomes the first NEXT button. Jobs gets Routine and Routine progress (with skipped steps).
+- Auto-chain rules (S7): when a worker starts or finishes a task, start a task on other workers or equipment at the same moment. Suggested from your own jobs (3+ times, 70%+, within 20 s); only approved rules run; one level deep; Undo removes chained rows; rows marked "auto-chain"; Row_Extras names the rule.
+- Study pack format 3 carries equipment types and states, routines and rules.
+- Safety: an on-phone backup of the old data is saved automatically before an update. Deleting a study now also deletes its photos / voice notes; deleting a job waits for its media to be removed.
+- Upgrades v0.2 data in place (schema 3; new fields only). Tapping an equipment state keeps the worker's task pad on screen.
+
 ## 0.2.0 — 2026-12-18 (Phase 2: field-ready)
 - Photos, video and voice notes on the job screen, linked to the worker and task running at that moment (JOB##_Photo## names). Photo size setting.
 - Reminders engine (study pack): job-start checklist, task-start / task-end photo prompts, "what are they waiting on?", "still on the same task?", 30-min on-phone auto-backup + battery check. Snooze / skip / turn off; answers saved on the row.

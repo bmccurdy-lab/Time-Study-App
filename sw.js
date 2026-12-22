@@ -1,9 +1,10 @@
-/* Time Study Field App — sw.js (service worker) — v0.2.0 · 2026-12-18
+/* Time Study Field App — sw.js (service worker) — v0.3.0 · 2026-12-22
    Saves the app files on the phone so it opens with no signal.
    Change VERSION on every release so phones pick up the update.
    v0.2 note: uses its own cache name ("tsf2-") and only reads from it, so the
-   archived v0.1 copy in /v1/ (cache "tsfa-0.1.0") keeps working side by side. */
-const VERSION = '0.2.0';
+   archived v0.1 copy in /v1/ (cache "tsfa-0.1.0") keeps working side by side.
+   v0.3 note: same "tsf2-" prefix, so installing v0.3 removes the old v0.2 app cache (data is not in the cache). */
+const VERSION = '0.3.0';
 const PREFIX = 'tsf2-';
 const CACHE = PREFIX + VERSION;
 const FILES = [

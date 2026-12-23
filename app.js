@@ -1,7 +1,12 @@
 /*!
  * Time Study Field App — app.js
- * Version 0.3.0 · 2026-12-22 · v0.3 build
- * New in 0.3: ⟳ lap timer (A2), equipment lanes (F2), saved routines (S4), auto-chain rules (S7),
+ * Version 1.0.0 · 2026-12-22 · v1.0 team release
+ * New in 1.0: multi-step Undo (header Undo button + longer, adjustable Undo bar), ↩ Back can set off auto-chain
+ * rules, gap-free timeline edits (fill the hole when a row is deleted, keep touching rows joined, insert a row
+ * inside a longer one, close gaps, gap/overlap markers), phone-safe icons, and a much bigger Settings screen
+ * (undo time and depth, message time, vibration, started-earlier buttons, NEXT count, text size, theme,
+ * keep screen on, snooze minutes, edit defaults).
+ * New in 0.3: 🔁 lap timer (A2), equipment lanes (F2), saved routines (S4), auto-chain rules (S7),
  * pre-update on-phone backup, media clean-up when a study or job is deleted.
  * New in 0.2 (2026-12-18): photos / video / voice, reminders, job wrap-up (outcome, issues, conditions),
  * apply-to-crew, pause / resume, GPS, pocket lock, big-button mode, on-phone auto-backups,
@@ -24,12 +29,13 @@
   let S = C.emptyState();
   let view = { name: 'home' };
   const ui = {
-    selLane: {}, padCat: 'all', undo: null, wakeWanted: false, wakeLock: null,
+    selLane: {}, padCat: 'all', undoStack: [], undoUntil: 0, wakeWanted: false, wakeLock: null,
     exportJobIds: null, installEvt: null, profileId: null, lastIssues: [], swWaiting: null,
     reminderQueue: [], snoozed: [], fired: {}, legacy: null, locked: false, mediaZip: null, audio: null, rec: null,
     draftEquip: null, chainSug: [], upgradedFrom: null,
   };
-  // taps that may set off an auto-chain rule (never Back, Talk, Lap, crew, resume or another chain)
+  // taps that may set off an auto-chain rule (never Talk, Lap, crew, resume or another chain).
+  // v1.0: ↩ Back also counts (Settings → chainOnBack), except when it only ends a Talk to IE.
   const CHAIN_METHODS = new Set(['pad', 'next', 'next-alt', 'new', 'state']);
   const EQ_KIND = { working: 'Counts as working', idle: 'Idle / waiting', travel: 'Travelling', down: 'Down / broken' };
   let modelCache = null;
@@ -228,7 +234,8 @@
     $toast.textContent = msg;
     $toast.className = 'show';
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => ($toast.className = ''), ms || 2600);
+    const f = Math.min(4, Math.max(0.5, Number(S.settings && S.settings.msgTime) || 1));
+    toastTimer = setTimeout(() => ($toast.className = ''), (ms || 2600) * (ms && ms >= 15000 ? 1 : f));
   }
   function openModal(html) {
     $modal.innerHTML = `<div class="overlay" data-act="modalBg"><div class="sheet" role="dialog" aria-modal="true">${html}</div></div>`;
@@ -245,7 +252,7 @@
     window.scrollTo(0, 0);
   }
   function feedback(laneId) {
-    try { if (navigator.vibrate) navigator.vibrate(30); } catch (e) { /* ignore */ }
+    try { if (navigator.vibrate && S.settings.vibrate !== false) navigator.vibrate(30); } catch (e) { /* ignore */ }
     requestAnimationFrame(() => {
       const el = document.querySelector(`[data-lane-card="${laneId}"]`);
       if (el) {
@@ -486,7 +493,7 @@
         });
       } catch (e) { /* ignore */ }
     }
-    try { if (navigator.vibrate) navigator.vibrate([150, 80, 150]); } catch (e) { /* ignore */ }
+    try { if (navigator.vibrate && S.settings.vibrate !== false) navigator.vibrate([150, 80, 150]); } catch (e) { /* ignore */ }
   }
 
   // ----- reminders (Section 9) -----
@@ -593,7 +600,7 @@
     if (rule.ask === 'checklist') actions += `<button class="btn" data-act="remAnswer" data-resp="done">✓ Done</button>`;
     if (rule.ask === 'waitReason') actions += `<div class="chipset">${st.waitReasons.map((w) => `<button class="chip" data-act="remWait" data-v="${esc(w)}">${esc(w)}</button>`).join('')}</div>`;
     if (rule.ask === 'confirm') actions += `<button class="btn primary" data-act="remAnswer" data-resp="yes, same task">Yes, same task</button><button class="btn" data-act="remChange">Change task</button>`;
-    actions += `<button class="btn small ghost" data-act="remSnooze">Snooze 5 min</button>`;
+    actions += `<button class="btn small ghost" data-act="remSnooze">Snooze ${esc(snoozeMin())} min</button>`;
     if (rule.ask !== 'confirm') actions += `<button class="btn small ghost" data-act="remAnswer" data-resp="skipped">Skip</button>`;
     actions += `<button class="btn small ghost" data-act="remOff">Turn off</button>`;
     return `<div class="reminder" role="alert"><div class="rem-head">🔔 <b>${esc(rule.text)}</b>${more > 0 ? ` <span class="tag">+${more} more</span>` : ''}</div>
@@ -689,8 +696,8 @@
     if (ui.legacy && !S.legacyImported) {
       const L = ui.legacy;
       h += `<section class="card hi"><b>Data from v0.1 found on this phone</b>
-        <p>${L.studies.length} stud${L.studies.length === 1 ? 'y' : 'ies'} and ${(L.jobs || []).length} job${(L.jobs || []).length === 1 ? '' : 's'}. Copy them into v0.2? The v0.1 app keeps its own copy, untouched.</p>
-        <div class="row"><button class="btn primary" data-act="legacyCopy">Copy into v0.2</button><button class="btn" data-act="legacyLater">Not now</button></div></section>`;
+        <p>${L.studies.length} stud${L.studies.length === 1 ? 'y' : 'ies'} and ${(L.jobs || []).length} job${(L.jobs || []).length === 1 ? '' : 's'}. Copy them into this version? The v0.1 app keeps its own copy, untouched.</p>
+        <div class="row"><button class="btn primary" data-act="legacyCopy">Copy into this app</button><button class="btn" data-act="legacyLater">Not now</button></div></section>`;
     }
     if (!S.studies.length) {
       h += `<section class="card"><h2>Welcome</h2>
@@ -731,13 +738,13 @@
     }
     const lastB = S.lastBackupAt ? C.ymd(S.lastBackupAt) + ' ' + C.fmtClock(S.lastBackupAt).slice(0, 5) : 'never';
     h += `<nav class="grid">
-      <button class="tile primary" data-act="go" data-to="newjob"><span>▶</span>Start a new job</button>
-      <button class="tile" data-act="go" data-to="export"><span>⇪</span>Export to Excel</button>
-      <button class="tile" data-act="go" data-to="study"><span>☰</span>Study setup<small>task list · lists · pack</small></button>
-      <button class="tile" data-act="go" data-to="jobs"><span>▤</span>Jobs<small>${S.jobs.filter((j) => j.studyId === st.id).length} in this study</small></button>
-      <button class="tile" data-act="go" data-to="backup"><span>⛁</span>Backup &amp; restore<small>last: ${esc(lastB)}</small></button>
-      <button class="tile" data-act="go" data-to="help"><span>?</span>How to use</button>
-      <button class="tile" data-act="go" data-to="settings"><span>⚙</span>Settings<small>big buttons · sound · photos</small></button>
+      <button class="tile primary" data-act="go" data-to="newjob"><span>▶️</span>Start a new job</button>
+      <button class="tile" data-act="go" data-to="export"><span>📤</span>Export to Excel</button>
+      <button class="tile" data-act="go" data-to="study"><span>📝</span>Study setup<small>task list · lists · pack</small></button>
+      <button class="tile" data-act="go" data-to="jobs"><span>🗂️</span>Jobs<small>${S.jobs.filter((j) => j.studyId === st.id).length} in this study</small></button>
+      <button class="tile" data-act="go" data-to="backup"><span>💾</span>Backup &amp; restore<small>last: ${esc(lastB)}</small></button>
+      <button class="tile" data-act="go" data-to="help"><span>❓</span>How to use</button>
+      <button class="tile" data-act="go" data-to="settings"><span>⚙️</span>Settings<small>undo · text size · sound · photos</small></button>
     </nav>`;
     const size = (localStorage.getItem(LS_KEY) || JSON.stringify(S)).length;
     h += `<p class="muted center">Using about ${bytesText(size)} on this phone.</p>`;
@@ -837,17 +844,23 @@
       <div class="grow"><div class="title">${esc(job.location || job.code)}</div>
       <div class="sub">${esc(job.code)}${job.wo ? ' · WO ' + esc(job.wo) : ''} · ${m.first ? `elapsed <span data-since="${m.first}">0:00</span>` : 'not started'}</div></div>
       <span id="saveDot" class="save saved">Saved ✓</span>
-      <button class="icon ${ui.wakeWanted ? 'on' : ''}" data-act="wake" aria-label="Keep screen on" title="Keep screen on">☀</button>
+      ${undoList(job.id).length && !undoBarOn(job.id) ? `<button class="icon txt" data-act="undo" aria-label="Undo last tap" title="Undo last tap">Undo<sup>${undoList(job.id).length}</sup></button>` : ''}
+      <button class="icon ${ui.wakeWanted ? 'on' : ''}" data-act="wake" aria-label="Keep screen on" title="Keep screen on">☀️</button>
     </header>`;
 
-    if (ui.undo && ui.undo.jobId === job.id && Date.now() < ui.undo.until) {
-      const r = S.rows.find((x) => x.id === ui.undo.rowId);
+    const top = undoBarOn(job.id) ? undoTop(job.id) : null;
+    if (top) {
+      const r = S.rows.find((x) => x.id === top.rowId);
       if (r && !r.deleted) {
-        h += `<div id="undoBar" class="undo"><span class="what">${r.method === 'lap' ? 'New lap' : 'Started'} <b>${esc(C.rowLabel(st, r))}</b>${ui.undo.chainIds && ui.undo.chainIds.length ? ` <span class="tag hi">+${ui.undo.chainIds.length} auto-chain</span>` : ''}</span>
-          <button class="btn small" data-act="undo">Undo</button>
+        const n = undoList(job.id).length;
+        const timed = isFinite(ui.undoUntil);
+        h += `<div id="undoBar" class="undo"><div class="undo-top"><span class="what">${r.method === 'lap' ? 'New lap' : 'Started'} <b>${esc(laneName(job, r.laneId))} → ${esc(C.rowLabel(st, r))}</b>${top.chainIds && top.chainIds.length ? ` <span class="tag hi">+${top.chainIds.length} auto-chain</span>` : ''}${top.crewIds && top.crewIds.length ? ` <span class="tag hi">+${top.crewIds.length} crew</span>` : ''}</span>
+          <button class="btn small ghost undo-x" data-act="undoHide" aria-label="Hide the undo bar" title="Hide (Undo stays in the top bar)">✕</button></div>
+          <button class="btn small undo-btn" data-act="undo">Undo${n > 1 ? ` <small>(${n})</small>` : ''}</button>
           <span class="muted">Started earlier:</span>
-          <button class="btn small" data-act="backdate" data-s="15">15s</button><button class="btn small" data-act="backdate" data-s="30">30s</button><button class="btn small" data-act="backdate" data-s="60">60s</button>
-          ${C.workerLanes(job).length > 1 && !r.equip && !(ui.undo.crewIds && ui.undo.crewIds.length) ? '<button class="btn small crew" data-act="crew">👥 Same for all crew</button>' : ''}</div>`;
+          ${backdateList().map((x) => `<button class="btn small" data-act="backdate" data-s="${x}">${x < 60 || x % 60 ? x + 's' : x / 60 + 'm'}</button>`).join('')}
+          ${C.workerLanes(job).length > 1 && !r.equip && !(top.crewIds && top.crewIds.length) ? '<button class="btn small crew" data-act="crew">👥 Same for all crew</button>' : ''}
+          ${timed ? '<span class="undo-left" aria-hidden="true"><span id="undoLeft"></span></span>' : ''}</div>`;
       }
     }
 
@@ -867,10 +880,11 @@
       const last = rows[rows.length - 1];
       const curKey = cur ? C.rowKey(cur) : last ? C.rowKey(last) : null;
       const val = cur ? C.rowValue(st, cur) : '';
-      let preds = C.predictNext(st, mc.model, lane.role, curKey, 3);
+      const nNext = Math.min(3, Math.max(1, Number(S.settings.nextCount) || 3));
+      let preds = C.predictNext(st, mc.model, lane.role, curKey, nNext);
       const rp = C.routineProgress(S, st, job, lane.id);
       if (rp && rp.next && rp.next !== curKey) {
-        preds = [{ key: rp.next, pct: null, src: 'routine', step: rp.done + 1, n: rp.n }].concat(preds.filter((p) => p.key !== rp.next)).slice(0, 3);
+        preds = [{ key: rp.next, pct: null, src: 'routine', step: rp.done + 1, n: rp.n }].concat(preds.filter((p) => p.key !== rp.next)).slice(0, nNext);
       }
       const lapInfo = cur ? C.currentLap(S, st, job, lane.id) : null;
       const curTask = cur ? C.taskById(st, cur.taskId) : null;
@@ -902,7 +916,7 @@
               ${i === 0 ? '<small>NEXT' + (p.src === 'routine' ? ' · step ' + p.step + ' of ' + p.n : '') + '</small>' : ''}${esc(C.keyLabel(st, p.key))}${p.pct != null ? ` <small>${p.pct}%</small>` : ''}</button>`
             )
             .join('')}
-          ${showLap ? `<button class="lapbtn" data-act="lap" data-lane="${lane.id}">⟳ Lap <small>start lap ${lapInfo ? lapInfo.lap + 1 : 2}</small></button>` : ''}
+          ${showLap ? `<button class="lapbtn" data-act="lap" data-lane="${lane.id}">🔁 Lap <small>start lap ${lapInfo ? lapInfo.lap + 1 : 2}</small></button>` : ''}
           ${back ? `<button class="back" data-act="back" data-lane="${lane.id}" title="Back to previous task">↩ ${esc(C.rowLabel(st, back))}</button>` : ''}
         </div>
       </article>`;
@@ -973,7 +987,7 @@
   }
   function lapHtml(li) {
     if (!li) return '';
-    return `<div class="lapinfo">⟳ Lap ${li.lap}${li.n ? ` · ${li.n} done · avg ${C.fmtDur(li.avg)} · best ${C.fmtDur(li.min)} · worst ${C.fmtDur(li.max)}` : ''}</div>`;
+    return `<div class="lapinfo">🔁 Lap ${li.lap}${li.n ? ` · ${li.n} done · avg ${C.fmtDur(li.avg)} · best ${C.fmtDur(li.min)} · worst ${C.fmtDur(li.max)}` : ''}</div>`;
   }
   function mediaTag(row) {
     const n = row ? S.media.filter((x) => !x.deleted && x.rowId === row.id).length : 0;
@@ -990,18 +1004,87 @@
       return;
     }
     if (method !== 'state') ui.selLane[job.id] = laneId; // equipment taps keep the worker's task pad on screen
-    ui.undo = { rowId: res.row.id, until: Date.now() + 5000, jobId: job.id, crewIds: [], chainIds: [] };
+    const entry = { rowId: res.row.id, jobId: job.id, crewIds: [], chainIds: [] };
     if (method !== 'talk') onTaskStarted(job, res.row, res.prev);
-    if (CHAIN_METHODS.has(method)) ui.undo.chainIds = C.runChains(S, job, res.row, res.prev);
+    const chainOk = CHAIN_METHODS.has(method) || (method === 'back' && S.settings.chainOnBack !== false && !(opts && opts.fromTalk));
+    if (chainOk) entry.chainIds = C.runChains(S, job, res.row, res.prev);
+    pushUndo(entry);
     save();
     render();
     feedback(laneId);
-    if (ui.undo.chainIds.length) {
+    if (entry.chainIds.length) {
       const st = C.study(S, job.studyId);
-      toast('Auto-chain: ' + ui.undo.chainIds.map((id) => {
+      toast('Auto-chain: ' + entry.chainIds.map((id) => {
         const r = S.rows.find((x) => x.id === id);
         return laneName(job, r.laneId) + ' → ' + C.rowLabel(st, r);
       }).join(' · '), 3500);
+    }
+  }
+
+  // ----- v1.0 multi-step undo -----
+  // Every timing tap (task, NEXT, Back, lap, equipment state) is one entry, newest last, per job.
+  // Undo always takes back the newest one first, so the timeline stays consistent. Entries are
+  // dropped when the timeline is changed another way (Edit, Pause, Stop, End job).
+  function undoList(jobId) {
+    return ui.undoStack.filter((u) => u.jobId === jobId);
+  }
+  function undoTop(jobId) {
+    const l = undoList(jobId);
+    return l[l.length - 1] || null;
+  }
+  function undoBarOn(jobId) {
+    return !!undoTop(jobId) && Date.now() < ui.undoUntil;
+  }
+  function showUndoBar() {
+    const sec = Number(S.settings.undoSec);
+    ui.undoUntil = sec > 0 ? Date.now() + sec * 1000 : Infinity;
+  }
+  function pushUndo(entry) {
+    ui.undoStack.push(Object.assign({ crewIds: [], chainIds: [], t: Date.now() }, entry));
+    const depth = Math.max(1, Math.min(100, Number(S.settings.undoDepth) || 20));
+    const mine = undoList(entry.jobId);
+    if (mine.length > depth) {
+      const drop = new Set(mine.slice(0, mine.length - depth));
+      ui.undoStack = ui.undoStack.filter((u) => !drop.has(u));
+    }
+    showUndoBar();
+  }
+  function clearUndo(jobId) {
+    ui.undoStack = jobId ? ui.undoStack.filter((u) => u.jobId !== jobId) : [];
+    if (!jobId) ui.undoUntil = 0;
+  }
+  /** An entry can be undone only if each of its rows is still the running row of its worker
+   *  (newer taps are undone first, which sets these rows running again). */
+  function undoValid(u) {
+    return [u.rowId].concat(u.crewIds || [], u.chainIds || []).every((id) => {
+      const r = S.rows.find((x) => x.id === id);
+      return !!(r && !r.deleted && r.end == null && C.openRow(S, r.jobId, r.laneId) === r);
+    });
+  }
+  function backdateList() {
+    const v = String(S.settings.backdateSecs || '15,30,60')
+      .split(/[,\s]+/)
+      .map(Number)
+      .filter((x) => isFinite(x) && x >= 1 && x <= 900)
+      .map(Math.round);
+    const out = Array.from(new Set(v)).slice(0, 4);
+    return out.length ? out : [15, 30, 60];
+  }
+  function snoozeMin() {
+    return Math.max(1, Math.min(60, Math.round(Number(S.settings.snoozeMin) || 5)));
+  }
+  function applyLook() {
+    const set = S.settings || {};
+    const pct = Math.max(80, Math.min(150, Number(set.textSize) || 100));
+    document.documentElement.style.fontSize = (16 * pct) / 100 + 'px';
+    document.documentElement.classList.toggle('light', set.theme === 'light');
+    document.documentElement.classList.toggle('dark', set.theme === 'dark');
+    document.body.classList.toggle('big', !!set.bigButtons);
+  }
+  function autoWake() {
+    if (S.settings.autoWake && 'wakeLock' in navigator && !ui.wakeLock) {
+      ui.wakeWanted = true;
+      requestWake();
     }
   }
 
@@ -1032,18 +1115,23 @@
     <section class="card"><h3>Wrap-up</h3>${wrapChips(job, st)}</section>`;
     job.lanes.forEach((lane) => {
       const rows = C.laneRows(S, job.id, lane.id);
+      const gaps = C.laneGaps(S, job, lane.id);
+      const gapAfter = new Map(gaps.map((g) => [g.prevId, g]));
+      const openGaps = gaps.filter((g) => g.kind === 'gap');
       h += `<section class="card"><div class="row between"><h3>${lane.kind === 'equip' ? '🚜 ' : ''}${esc(lane.role)}${lane.name ? ' · ' + esc(lane.name) : ''}${lane.ref ? ' <em class="tag">ref only</em>' : ''}</h3>
-        <button class="btn small" data-act="addRow" data-lane="${lane.id}">+ Add row</button></div>
+        <div class="row small-gap nowrap">${openGaps.length ? `<button class="btn small" data-act="closeGaps" data-lane="${lane.id}" title="Stretch each row to meet the next one">Close ${openGaps.length} gap${openGaps.length > 1 ? 's' : ''}</button>` : ''}<button class="btn small" data-act="addRow" data-lane="${lane.id}">+ Add row</button></div></div>
         ${rows.length ? '' : '<p class="muted">No rows yet.</p>'}
         ${rows
           .map((r) => {
             const v = C.rowValue(st, r);
+            const g = gapAfter.get(r.id);
+            const mark = g ? `<div class="gapline ${g.kind}">${g.kind === 'gap' ? '⚠️ ' + C.fmtDur(g.sec) + ' gap (not logged)' : g.kind === 'overlap' ? '⚠️ ' + C.fmtDur(g.sec) + ' overlap' : '⏸️ ' + C.fmtDur(g.sec) + ' paused'}</div>` : '';
             return `<button class="rowline ${valClass(v)}" data-act="editRow" data-row="${r.id}">
             <span class="t">${C.fmtClock(r.start)}–${r.end ? C.fmtClock(r.end) : '<b>running</b>'}</span>
             <span class="l">${esc(C.rowLabel(st, r))}${r.desc ? ` <small>· ${esc(r.desc)}</small>` : ''}</span>
             <span class="d">${C.fmtDur(C.durSec(r))}</span>
             <span class="f">${esc(v || '—')}${r.excl ? ' · excl' : ''}${r.edited ? ' · edited' : ''}${r.auto && r.auto.length ? ' · auto' : ''}${r.note ? ' · note' : ''}</span>
-          </button>`;
+          </button>${mark}`;
           })
           .join('')}
       </section>`;
@@ -1117,14 +1205,40 @@
   function scrSettings() {
     const st = S.settings;
     let h = header('Settings', 'This phone only', 'home');
-    h += `<section class="card">
-      <label class="check"><input type="checkbox" data-chg="setting" data-f="bigButtons" ${st.bigButtons ? 'checked' : ''}>Big-button mode (gloves, sunlight)</label>
-      <label class="check"><input type="checkbox" data-chg="setting" data-f="sound" ${st.sound ? 'checked' : ''}>Sound for reminders</label>
-      <label>Photo size saved<select data-chg="setting" data-f="photoMaxPx">${[[1024, 'Small (1024 px) — saves space'], [1600, 'Standard (1600 px)'], [2048, 'Large (2048 px)'], [0, 'Original (largest files)']]
-        .map(([v, l]) => `<option value="${v}" ${Number(st.photoMaxPx) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+    if (view.jobId && getJob(view.jobId) && getJob(view.jobId).status === 'active') {
+      h = h.replace('<button class="icon" data-act="go" data-to="home" aria-label="Back">‹</button>', `<button class="icon" data-act="openJob" data-job="${view.jobId}" aria-label="Back to the job">‹</button>`);
+    }
+    const sel = (f, opts) =>
+      `<select data-chg="setting" data-f="${f}">${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(st[f]) === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+    const chk = (f, label) => `<label class="check line opt"><input type="checkbox" data-chg="setting" data-f="${f}" ${st[f] ? 'checked' : ''}><span>${label}</span></label>`;
+    h += `<section class="card"><h3>⏱️ Timing &amp; undo</h3>
+      <label>Undo bar stays up for${sel('undoSec', [[5, '5 seconds'], [10, '10 seconds (default)'], [15, '15 seconds'], [30, '30 seconds'], [60, '1 minute'], [0, 'Until I close it or tap again']])}</label>
+      <label>Undo can step back through${sel('undoDepth', [[5, 'the last 5 taps'], [10, 'the last 10 taps'], [20, 'the last 20 taps (default)'], [50, 'the last 50 taps']])}</label>
+      <p class="muted">After the bar hides, a small <b>Undo</b> button stays in the top bar of the job screen. Undo always takes back the newest tap first.</p>
+      <label>“Started earlier” buttons (seconds, comma between)<input data-chg="setting" data-f="backdateSecs" value="${esc(st.backdateSecs)}" inputmode="numeric" autocomplete="off"></label>
+      <label>NEXT suggestions per worker${sel('nextCount', [[1, '1 (just the big NEXT button)'], [2, '2'], [3, '3 (default)']])}</label>
+      ${chk('chainOnBack', '↩ Back can set off auto-chain rules <small class="muted">(e.g., back to 301 Dig → Excavator: Working)</small>')}
+      ${chk('autoWake', 'Keep the screen on automatically while a job is open')}
+      ${chk('vibrate', 'Vibrate on each tap and on reminders')}</section>
+    <section class="card"><h3>✏️ Edit timeline</h3>
+      <label>When I delete a row, fill the hole by${sel('gapFill', [['prev', 'stretching the row before (default)'], ['next', 'starting the row after earlier'], ['split', 'splitting it between both'], ['none', 'leaving a gap']])}</label>
+      ${chk('joinEdits', 'When I change a row’s times, keep the rows around it joined')}
+      <p class="muted">Both are only defaults — you can change the choice each time. Paused time is never filled.</p></section>
+    <section class="card"><h3>👀 Look &amp; feel</h3>
+      ${chk('bigButtons', 'Big-button mode (gloves, sunlight)')}
+      <label>Text size${sel('textSize', [[90, 'Smaller'], [100, 'Normal (default)'], [115, 'Large'], [130, 'Extra large']])}</label>
+      <label>Theme${sel('theme', [['auto', 'Follow the phone (default)'], ['light', 'Always light'], ['dark', 'Always dark']])}</label>
+      <label>Pop-up messages stay for${sel('msgTime', [[1, 'Normal (default)'], [1.6, 'Longer'], [2.5, 'Longest']])}</label></section>
+    <section class="card"><h3>🔔 Reminders &amp; sound</h3>
+      ${chk('sound', 'Sound for reminders')}
+      <label>Snooze a reminder for${sel('snoozeMin', [[2, '2 minutes'], [5, '5 minutes (default)'], [10, '10 minutes'], [15, '15 minutes']])}</label>
+      <p class="muted">Which reminders run is set per study: Study setup → Reminders.</p></section>
+    <section class="card"><h3>📷 Photos &amp; storage</h3>
+      <label>Photo size saved${sel('photoMaxPx', [[1024, 'Small (1024 px) — saves space'], [1600, 'Standard (1600 px)'], [2048, 'Large (2048 px)'], [0, 'Original (largest files)']])}</label>
       <label>Remind me to clear exported jobs after (days)<input type="number" min="1" max="365" data-chg="setting" data-f="clearDays" value="${esc(st.clearDays)}"></label>
-      <p class="muted">Dark mode follows the phone setting.</p></section>
-      <section class="card"><h3>Phone storage</h3><p id="storeInfo" class="muted">Checking…</p></section>`;
+      <p id="storeInfo" class="muted">Checking…</p></section>
+    <section class="card"><button class="btn small" data-act="settingsReset">Reset all settings to default</button>
+      <p class="muted">Settings belong to this phone. Study settings (task list, reminders, auto-chain rules) are in Study setup and travel in the study pack.</p></section>`;
     return h + footer();
   }
   async function fillStorageInfo() {
@@ -1158,6 +1272,8 @@
       <label>Free-text label / original label<input id="f_label" value="${esc(r.label || '')}" autocomplete="off"></label>`}
       <div class="two"><label>Start (hh:mm:ss)<input id="f_start" type="time" step="1" value="${r.start ? C.fmtClock(r.start) : ''}"></label>
       <label>End (hh:mm:ss)<input id="f_end" type="time" step="1" value="${r.end ? C.fmtClock(r.end) : ''}"></label></div>
+      <label class="check opt"><input type="checkbox" id="f_join" ${S.settings.joinEdits !== false ? 'checked' : ''}><span>Keep the rows around it joined (no gaps or overlaps)</span></label>
+      <p class="muted tight-p">${isNew ? 'Adding a row inside a longer row splits that row around it — handy for a missed task.' : 'If you change the times, the row before ends and the row after starts exactly at this row’s times.'}</p>
       <label>Task description<input id="f_desc" value="${esc(r.desc || '')}" list="phraseList" autocomplete="off"></label>
       <label>Row note (Notes column)<textarea id="f_note" rows="2">${esc(r.note || '')}</textarea></label>
       <div class="two"><label>Value<select id="f_value">${['', 'VA', 'NVAN', 'NVA'].map((v) => `<option value="${v}" ${(r.value || '') === v ? 'selected' : ''}>${v || 'Task default'}</option>`).join('')}</select></label>
@@ -1246,7 +1362,7 @@
           <select data-chg="taskValue" data-id="${t.id}" aria-label="Default value">${['', 'VA', 'NVAN', 'NVA'].map((v) => `<option value="${v}" ${t.value === v ? 'selected' : ''}>${v || '—'}</option>`).join('')}</select>
           <button class="icon small" data-act="taskMove" data-id="${t.id}" data-d="-1" ${ti === 0 ? 'disabled' : ''} aria-label="Up">↑</button>
           <button class="icon small" data-act="taskMove" data-id="${t.id}" data-d="1" ${ti === ts.length - 1 ? 'disabled' : ''} aria-label="Down">↓</button>
-          <button class="btn tiny ${t.lap ? 'lap-on' : ''}" data-act="taskLap" data-id="${t.id}" title="Show the Lap button for this task">⟳ ${t.lap ? 'Lap on' : 'Lap'}</button>
+          <button class="btn tiny ${t.lap ? 'lap-on' : ''}" data-act="taskLap" data-id="${t.id}" title="Show the Lap button for this task">🔁 ${t.lap ? 'Lap on' : 'Lap'}</button>
           <button class="btn tiny" data-act="taskHide" data-id="${t.id}">${t.hidden ? 'Show' : 'Hide'}</button>
           ${usage.get(t.id) ? `<small class="muted">${usage.get(t.id)} rows</small>` : `<button class="icon small" data-act="taskDel" data-id="${t.id}" aria-label="Delete">✕</button>`}
         </div>`
@@ -1299,8 +1415,8 @@
       <label>Reason used by “Talk to IE”<select data-chg="studyField" data-f="talkReason">${excl(st.talkReason)}</select></label>
       <label>Reason used for “reference only” workers<select data-chg="studyField" data-f="refReason">${excl(st.refReason)}</select></label></section>
       <section class="card"><h3>Lap timer</h3>
-      <label class="check"><input type="checkbox" data-chg="studyBool" data-f="lapAll" ${st.lapAll ? 'checked' : ''}>Show ⟳ Lap on every task</label>
-      <p class="muted">Off = only on tasks marked ⟳ Lap in the Task list. Each lap is its own row of the same task, numbered in Row_Extras → Lap #.</p></section>
+      <label class="check"><input type="checkbox" data-chg="studyBool" data-f="lapAll" ${st.lapAll ? 'checked' : ''}>Show 🔁 Lap on every task</label>
+      <p class="muted">Off = only on tasks marked 🔁 Lap in the Task list. Each lap is its own row of the same task, numbered in Row_Extras → Lap #.</p></section>
       <section class="card"><h3>Cycles</h3><p class="muted">A new cycle starts each time a worker begins this task. “Auto” uses the most common first work step of each job${cs ? ` (now: <b>${esc(C.keyLabel(st, cs))}</b>)` : ''}.</p>
       <label>Cycle starts at<select data-chg="studyField" data-f="cycleStart">${cycOpts
         .map((k) => `<option value="${esc(k)}" ${st.cycleStart === k ? 'selected' : ''}>${k === 'auto' ? 'Auto' : k === 'none' ? 'Do not number cycles' : esc(C.keyLabel(st, k))}</option>`)
@@ -1611,13 +1727,18 @@
       <li><b>Create a study.</b> No task codes yet? That’s fine — use <b>open mode</b> and name steps as you go.</li>
       <li><b>Start a job:</b> date, observer, address, WO #, and one lane per worker (role first, name optional).</li>
       <li><b>Time it:</b> tap a worker card, then tap the task. One tap ends the last task and starts the new one. Big <b>NEXT</b> buttons show the most likely next task — tap it when it’s right.</li>
-      <li><b>Fix mistakes:</b> <b>Undo</b> or <b>started 15/30/60 s ago</b> right after a tap; <b>↩ Back</b> returns to the task before an interruption; <b>Edit</b> changes any row later.</li>
+      <li><b>Fix mistakes:</b> <b>Undo</b> (tap again to go back further) or <b>started earlier</b> right after a tap; <b>↩ Back</b> returns to the task before an interruption; <b>Edit timeline</b> changes any row later without leaving gaps.</li>
       <li><b>Value</b> comes from the task list. Tap the VA/NVAN/NVA badge to change it for this one row.</li>
       <li><b>Talk to IE</b> marks time the crew spends talking to you so it’s excluded. Tap ↩ Back when they’re done.</li>
       <li><b>End job</b>, then <b>Export</b>. The check step suggests fixes for tiny rows, small gaps and overlaps. Save the Excel file to OneDrive or Teams.</li>
       <li>After a day or two in open mode, build the task list in <b>Study setup</b> and <b>Re-code</b> the early steps in one tap each.</li></ol></section>
+      <section class="card"><h3>New in v1.0</h3><ul>
+      <li><b>Undo more than once.</b> Each Undo takes back the newest tap; tap again to go back further. The Undo bar stays up longer (adjustable), and a small <b>Undo</b> button stays in the top bar after it hides.</li>
+      <li><b>↩ Back sets off auto-chain rules</b> too (e.g., back to 301 Dig → Excavator: Working). Coming back from Talk to IE does not.</li>
+      <li><b>No-gap edits.</b> Deleting a row asks how to fill the time it leaves. Changing a row’s times keeps the rows around it joined. Adding a row inside a longer row splits it around the new one. <b>Close gaps</b> fixes a whole worker in one tap, and gaps / overlaps are marked in the timeline.</li>
+      <li><b>More settings</b> (⚙️ on the home screen or ⋯ More): undo time and depth, “started earlier” buttons, NEXT count, text size, theme, message time, vibration, keep screen on, snooze time and edit defaults.</li></ul></section>
       <section class="card"><h3>New in v0.3</h3><ul>
-      <li><b>⟳ Lap</b> for repeated steps (one fitting, one sheet). Turn it on per task in Study setup → Task list (or for every task in Lists &amp; settings). Each lap is its own row; the card shows count, average, best and worst.</li>
+      <li><b>🔁 Lap</b> for repeated steps (one fitting, one sheet). Turn it on per task in Study setup → Task list (or for every task in Lists &amp; settings). Each lap is its own row; the card shows count, average, best and worst.</li>
       <li><b>🚜 Equipment lanes</b>: add an excavator, vac truck or dump truck on the New job card. Tap Working / Idle / Travelling on its card. Exported to Equipment_Log, not the labor sheet.</li>
       <li><b>Routines</b>: save a known order of steps (Study setup → Routines, or copy it from a timed job). Pick it on the New job card to see “step 4 of 9” and get the next step on NEXT.</li>
       <li><b>Auto-chain</b>: approve a rule such as “GLW starts 301 Dig → Excavator: Working” (Study setup → Auto-chain). The app suggests rules it sees in your jobs. Undo removes chained rows too.</li></ul></section>
@@ -1650,7 +1771,7 @@
     mediaUrls = [];
     $app.innerHTML = html;
     $app.className = 'scr-' + view.name;
-    document.body.classList.toggle('big', !!S.settings.bigButtons);
+    applyLook();
     setSaveState(Store.busy ? 'saving' : 'saved');
     tick();
     if (view.name === 'edit') hydrateMedia();
@@ -1664,10 +1785,19 @@
       const s = Number(el.dataset.since);
       if (s) el.textContent = C.fmtDur((now - s) / 1000);
     });
-    if (ui.undo && now >= ui.undo.until) {
-      ui.undo = null;
+    if (ui.undoUntil && now >= ui.undoUntil) {
+      ui.undoUntil = 0;
       const bar = document.getElementById('undoBar');
-      if (bar) bar.remove();
+      if (bar) {
+        bar.remove();
+        // show the small Undo button in the top bar (keeps typing in a pop-up safe: only the screen redraws)
+        if (view.name === 'live') render();
+      }
+    }
+    const left = document.getElementById('undoLeft');
+    if (left && isFinite(ui.undoUntil) && ui.undoUntil > now) {
+      const tot = Math.max(1, Number(S.settings.undoSec) || 10) * 1000;
+      left.style.width = Math.max(0, Math.min(100, ((ui.undoUntil - now) / tot) * 100)) + '%';
     }
     if (ui.rec && now - ui.rec.start >= ui.rec.max * 1000 && ui.rec.rec.state === 'recording') ui.rec.rec.stop();
     tickN = (tickN + 1) % 5;
@@ -1736,6 +1866,7 @@
     openJob: (el) => {
       const j = getJob(el.dataset.job);
       if (!j) return;
+      if (j.status === 'active') autoWake();
       go(j.status === 'active' ? 'live' : 'edit', { jobId: j.id });
     },
     reopenJob: (el) => {
@@ -1794,6 +1925,7 @@
       ui.selLane[job.id] = job.lanes[0].id;
       save();
       try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) { /* ignore */ }
+      autoWake();
       go('live', { jobId: job.id });
     },
     // ----- live
@@ -1825,22 +1957,45 @@
       const lane = job.lanes.find((l) => l.id === el.dataset.lane);
       const t = backTarget(job, lane);
       if (!t) return;
+      const rows = C.laneRows(S, job.id, lane.id);
+      const fromTalk = !!(rows.length && rows[rows.length - 1].method === 'talk');
       const spec = t.taskId ? { taskId: t.taskId } : { label: t.label };
-      doStart(job, lane.id, spec, 'back', { allowSame: true, desc: t.desc, excl: t.excl && t.method !== 'talk' ? t.excl : undefined });
+      doStart(job, lane.id, spec, 'back', { allowSame: true, desc: t.desc, excl: t.excl && t.method !== 'talk' ? t.excl : undefined, fromTalk });
     },
     undo: () => {
-      if (!ui.undo) return;
-      (ui.undo.crewIds || []).concat(ui.undo.chainIds || []).reverse().forEach((id) => C.undoStart(S, id));
-      C.undoStart(S, ui.undo.rowId);
-      ui.undo = null;
+      const job = getJob(view.jobId);
+      if (!job) return;
+      const u = undoTop(job.id);
+      if (!u) return toast('Nothing left to undo.');
+      if (!undoValid(u)) {
+        clearUndo(job.id);
+        render();
+        return alert('That tap can’t be undone any more — the timeline was changed after it (an edit, stop or pause).\n\nUse ⋯ More → Edit timeline instead.');
+      }
+      const st = C.study(S, job.studyId);
+      const r = S.rows.find((x) => x.id === u.rowId);
+      const what = laneName(job, r.laneId) + ' → ' + C.rowLabel(st, r);
+      (u.crewIds || []).concat(u.chainIds || []).reverse().forEach((id) => C.undoStart(S, id));
+      C.undoStart(S, u.rowId);
+      ui.undoStack = ui.undoStack.filter((x) => x !== u);
+      const left = undoList(job.id).length;
+      if (left) showUndoBar();
+      else ui.undoUntil = 0;
       save();
       render();
-      toast('Undone — the previous task is running again.');
+      feedback(r.laneId);
+      toast('Undid ' + what + '.' + (left ? ` Tap Undo again to go back one more (${left} left).` : ' The task before it is running again.'), 3500);
+    },
+    undoHide: () => {
+      ui.undoUntil = 0;
+      render();
     },
     backdate: (el) => {
-      if (!ui.undo) return;
-      C.backdate(S, ui.undo.rowId, +el.dataset.s);
-      ui.undo.until = Date.now() + 4000;
+      const job = getJob(view.jobId);
+      const u = job && undoTop(job.id);
+      if (!u) return;
+      C.backdate(S, u.rowId, +el.dataset.s);
+      showUndoBar();
       save();
       render();
       toast('Start moved ' + el.dataset.s + ' s earlier.');
@@ -1988,6 +2143,7 @@
     laneStop: (el) => {
       const job = getJob(view.jobId);
       C.stopLane(S, job, el.dataset.lane);
+      clearUndo(job.id);
       save();
       closeModal();
       render();
@@ -2011,7 +2167,7 @@
       const job = getJob(view.jobId);
       if (!confirm('End ' + job.code + '? All running tasks stop now.')) return;
       C.endJob(S, job);
-      ui.undo = null;
+      clearUndo(job.id);
       ui.exportJobIds = null;
       ui.reminderQueue = ui.reminderQueue.filter((q) => q.jobId !== job.id);
       save();
@@ -2049,7 +2205,16 @@
       const label = stateEl ? stateEl.value : v('f_label').trim();
       if (!taskId && !label) return alert('Choose a task or type a label.');
       const changes = { taskId, label, start, end, desc: v('f_desc').trim(), note: v('f_note').trim(), value: v('f_value') || null, excl: v('f_excl'), waitReason: v('f_wait') };
+      const joinEl = document.getElementById('f_join');
+      const timesChanged = isNew || row.start !== start || row.end !== end;
+      const join = !!(joinEl && joinEl.checked && timesChanged);
+      if (join) {
+        const err = C.joinCheck(S, { id: row ? row.id : null, jobId: job.id, laneId: row ? row.laneId : el.dataset.lane, start, end });
+        if (err) return alert(err + '\n\nOr untick “Keep the rows around it joined” to save the times exactly as typed.');
+      }
       rememberPhrase(changes.desc);
+      clearUndo(job.id);
+      let target = row;
       if (isNew) {
         const nr = Object.assign(
           { id: C.uid('r'), jobId: job.id, studyId: job.studyId, laneId: el.dataset.lane, method: 'added in edit', edited: 'added later', auto: [], deleted: null, reminders: [], equip: !!stateEl },
@@ -2057,26 +2222,71 @@
         );
         S.rows.push(nr);
         C.log(S, 'row.add', { studyId: job.studyId, jobId: job.id, laneId: nr.laneId, rowId: nr.id, after: C.clone(nr) });
+        target = nr;
       } else {
         C.editRow(S, row, changes, row.start !== start || row.end !== end ? 'time edited' : 'edited');
       }
+      const moved = join ? C.joinRow(S, target) : [];
+      if (end == null) {
+        const lane = job.lanes.find((l) => l.id === target.laneId);
+        if (lane) lane.stopped = false;
+      }
       save();
       closeModal();
       render();
+      if (moved.length) toast(`Saved. ${moved.length} row${moved.length > 1 ? 's' : ''} around it moved so there’s no gap or overlap.`, 3500);
     },
     deleteRow: (el) => {
       const row = S.rows.find((r) => r.id === el.dataset.row);
-      if (!row || !confirm('Delete this row? It stays in the raw event log.')) return;
-      if (row.end == null) {
-        const job = getJob(row.jobId);
-        const lane = job.lanes.find((l) => l.id === row.laneId);
-        if (lane) lane.stopped = true;
-      }
-      row.deleted = 'user';
-      C.log(S, 'row.delete', { studyId: row.studyId, jobId: row.jobId, laneId: row.laneId, rowId: row.id, before: C.clone(row) });
+      if (!row) return;
+      const job = getJob(row.jobId);
+      const st = C.study(S, job.studyId);
+      const { prev, next } = C.laneNeighbors(S, row);
+      const def = S.settings.gapFill || 'prev';
+      const opts = [];
+      if (prev) opts.push(['prev', `Stretch the row before — “${esc(C.rowLabel(st, prev))}” runs until ${next ? C.fmtClock(next.start) : row.end ? C.fmtClock(row.end) : 'now (keeps running)'}`]);
+      if (next) opts.push(['next', `Start the row after earlier — “${esc(C.rowLabel(st, next))}” starts at ${prev && prev.end != null ? C.fmtClock(Math.min(prev.end, row.start)) : C.fmtClock(row.start)}`]);
+      if (prev && next) opts.push(['split', 'Split the time between both rows (meet in the middle)']);
+      opts.push(['none', 'Leave a gap (time not logged)']);
+      const pick = opts.some((o) => o[0] === def) ? def : opts[0][0];
+      openModal(`<h2>Delete this row?</h2>
+        <p><b>${esc(laneName(job, row.laneId))} · ${esc(C.rowLabel(st, row))}</b><br><span class="muted">${C.fmtClock(row.start)}–${row.end ? C.fmtClock(row.end) : 'running'} · ${C.fmtDur(C.durSec(row))}</span></p>
+        <p><b>Fill the time it leaves behind</b> so the worker’s timeline has no hole:</p>
+        <div class="col">${opts.map(([k, l]) => `<label class="check line opt"><input type="radio" name="gf" value="${k}" ${k === pick ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>
+        <p class="muted">Default choice: Settings → Edit timeline. The deleted row stays in the raw event log; moved rows are flagged “edited”.</p>
+        <div class="row"><button class="btn danger" data-act="deleteRowGo" data-row="${row.id}">Delete row</button><button class="btn" data-act="closeModal">Cancel</button></div>`);
+    },
+    deleteRowGo: (el) => {
+      const row = S.rows.find((r) => r.id === el.dataset.row);
+      if (!row) return closeModal();
+      const picked = document.querySelector('input[name="gf"]:checked');
+      const res = C.deleteRowFill(S, row, picked ? picked.value : 'none');
+      clearUndo(row.jobId);
       save();
       closeModal();
       render();
+      toast(res.fill === 'none' ? 'Row deleted (gap left).' : 'Row deleted and the gap filled.');
+    },
+    closeGaps: (el) => {
+      const job = getJob(view.jobId);
+      const gaps = C.laneGaps(S, job, el.dataset.lane).filter((g) => g.kind === 'gap');
+      if (!gaps.length) return toast('No gaps to close.');
+      const tot = gaps.reduce((a, g) => a + g.sec, 0);
+      if (!confirm(`Close ${gaps.length} gap${gaps.length > 1 ? 's' : ''} (${C.fmtDur(tot)} in total) for ${laneName(job, el.dataset.lane)}?\n\nEach row before a gap runs until the next row starts. Paused time is never filled.`)) return;
+      const n = C.closeGaps(S, job, el.dataset.lane);
+      clearUndo(job.id);
+      save();
+      render();
+      toast(`Closed ${n} gap${n === 1 ? '' : 's'}.`);
+    },
+    settingsReset: () => {
+      if (!confirm('Put every setting on this phone back to the default? (Your studies and jobs are not touched.)')) return;
+      const before = C.clone(S.settings);
+      S.settings = C.defaultSettings();
+      C.log(S, 'settings.reset', { before });
+      save();
+      render();
+      toast('Settings back to defaults.');
     },
     // ----- study setup
     studyTab: (el) => go('study', { tab: el.dataset.tab }),
@@ -2257,6 +2467,7 @@
     tidyAll: () => {
       const st = C.study(S);
       const n = C.tidyAll(S, st, ui.exportJobIds, false);
+      clearUndo();
       save();
       render();
       toast(`Applied ${n} fix${n === 1 ? '' : 'es'}.`);
@@ -2265,6 +2476,7 @@
       const issue = ui.lastIssues.find((i) => i.id === el.dataset.id);
       if (!issue) return;
       if (C.applyFix(S, issue)) {
+        clearUndo();
         save();
         render();
         toast('Fixed.');
@@ -2441,7 +2653,7 @@
       const res = C.lapTask(S, job, el.dataset.lane);
       if (!res || !res.row) return;
       ui.selLane[job.id] = el.dataset.lane;
-      ui.undo = { rowId: res.row.id, until: Date.now() + 5000, jobId: job.id, crewIds: [], chainIds: [] };
+      pushUndo({ rowId: res.row.id, jobId: job.id });
       save();
       render();
       feedback(el.dataset.lane);
@@ -2642,23 +2854,25 @@
       openModal(`<h2>More</h2><div class="moregrid">
         <button class="tile" data-act="video"><span>🎥</span>Video</button>
         <button class="tile" data-act="galleryPhoto"><span>🖼</span>Photo from gallery</button>
-        <button class="tile" data-act="details"><span>✎</span>Details<small>description · value · wait reason</small></button>
+        <button class="tile" data-act="details"><span>✏️</span>Details<small>description · value · wait reason</small></button>
         <button class="tile" data-act="${job.paused ? 'resume' : 'pause'}"><span>${job.paused ? '▶' : '⏸'}</span>${job.paused ? 'Resume all' : 'Pause all'}<small>lunch · observer break</small></button>
         <button class="tile" data-act="lock"><span>🔒</span>Pocket lock</button>
-        <button class="tile" data-act="addWorker" ${C.workerLanes(job).length >= 5 ? 'disabled' : ''}><span>＋</span>Add worker</button>
+        <button class="tile" data-act="addWorker" ${C.workerLanes(job).length >= 5 ? 'disabled' : ''}><span>➕</span>Add worker</button>
           <button class="tile" data-act="addEquip" ${job.lanes.filter((l) => l.kind === 'equip').length >= 3 ? 'disabled' : ''}><span>🚜</span>Add equipment</button>
-          <button class="tile" data-act="routinePick"><span>☷</span>Routine<small>${esc((C.routineById(C.study(S, job.studyId), job.routineId) || {}).name || 'none')}</small></button>
-        <button class="tile" data-act="go" data-to="edit" data-job="${job.id}"><span>⏲</span>Edit timeline</button>
+          <button class="tile" data-act="routinePick"><span>📋</span>Routine<small>${esc((C.routineById(C.study(S, job.studyId), job.routineId) || {}).name || 'none')}</small></button>
+        <button class="tile" data-act="go" data-to="edit" data-job="${job.id}"><span>🕒</span>Edit timeline</button>
         <button class="tile" data-act="gps" data-job="${job.id}"><span>📍</span>${job.gps ? 'Update GPS' : 'Capture GPS'}</button>
-        <button class="tile" data-act="briefing"><span>🛈</span>Crew briefing</button>
+        <button class="tile" data-act="briefing"><span>ℹ️</span>Crew briefing</button>
+        <button class="tile" data-act="go" data-to="settings" data-job="${job.id}"><span>⚙️</span>Settings<small>undo · text · sound</small></button>
       </div><button class="btn block" data-act="closeModal">Close</button>`);
     },
     crew: () => {
-      if (!ui.undo) return;
-      const job = getJob(ui.undo.jobId);
-      const made = C.applyToCrew(S, job, ui.undo.rowId);
-      ui.undo.crewIds = made;
-      ui.undo.until = Date.now() + 5000;
+      const job = getJob(view.jobId);
+      const u = job && undoTop(job.id);
+      if (!u) return;
+      const made = C.applyToCrew(S, job, u.rowId);
+      u.crewIds = made;
+      showUndoBar();
       save();
       render();
       toast(made.length ? `Started the same task for ${made.length} more worker${made.length > 1 ? 's' : ''}.` : 'Everyone is already on that task (or not started yet).');
@@ -2671,7 +2885,7 @@
     pauseGo: (el) => {
       const job = getJob(view.jobId);
       C.pauseJob(S, job, el.dataset.v);
-      ui.undo = null;
+      clearUndo(job.id);
       save();
       closeModal();
       render();
@@ -2679,6 +2893,7 @@
     resume: () => {
       const job = getJob(view.jobId);
       const made = C.resumeJob(S, job, true);
+      clearUndo(job.id);
       save();
       closeModal();
       render();
@@ -2765,7 +2980,7 @@
       const item = ui.reminderQueue.find((q) => q.jobId === job.id);
       if (!item) return;
       ui.reminderQueue = ui.reminderQueue.filter((q) => q !== item);
-      ui.snoozed.push({ item, until: Date.now() + 5 * 60000 });
+      ui.snoozed.push({ item, until: Date.now() + snoozeMin() * 60000 });
       C.log(S, 'reminder.snooze', { jobId: job.id, rowId: item.rowId, laneId: item.laneId });
       save();
       render();
@@ -3159,8 +3374,15 @@
     setting: (el) => {
       const f = el.dataset.f;
       const before = S.settings[f];
-      S.settings[f] = el.type === 'checkbox' ? el.checked : f === 'photoMaxPx' || f === 'clearDays' ? Math.max(0, Number(el.value) || 0) : el.value;
+      const NUM = ['photoMaxPx', 'clearDays', 'undoSec', 'undoDepth', 'msgTime', 'nextCount', 'textSize', 'snoozeMin'];
+      S.settings[f] = el.type === 'checkbox' ? el.checked : NUM.includes(f) ? Math.max(0, Number(el.value) || 0) : el.value;
       if (f === 'clearDays' && !S.settings.clearDays) S.settings.clearDays = 30;
+      if (f === 'backdateSecs') S.settings.backdateSecs = backdateList().join(',');
+      if (f === 'undoSec' && ui.undoUntil) showUndoBar();
+      if (f === 'autoWake' && !S.settings.autoWake && ui.wakeLock) {
+        ui.wakeWanted = false;
+        try { ui.wakeLock.release(); } catch (e) { /* ignore */ }
+      }
       C.log(S, 'setting', { field: f, before, after: S.settings[f] });
       if (f === 'sound' && S.settings.sound) unlockAudio();
       save();
@@ -3295,7 +3517,9 @@
     if (S.studies.length && !C.study(S)) S.activeStudyId = S.studies[0].id;
     const active = S.jobs.find((j) => j.status === 'active');
     view = active ? { name: 'live', jobId: active.id } : { name: 'home' };
+    if (active && S.settings.autoWake) ui.wakeWanted = true;
     render();
+    if (active) autoWake();
     const unexp = S.jobs.filter((j) => j.status === 'ended' && !j.exportedAt).length;
     if (ui.upgradedFrom) toast(`Updated to v${VERSION}. Your v${ui.upgradedFrom} data was backed up on the phone first.`, 5000);
     else if (unexp) toast(`${unexp} finished job${unexp > 1 ? 's' : ''} not exported yet.`, 3500);

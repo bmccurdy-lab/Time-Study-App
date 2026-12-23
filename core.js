@@ -1,6 +1,7 @@
 /*!
  * Time Study Field App — core.js
- * Version 0.3.0 · 2026-12-22 · v0.3 build (lap timer, equipment lanes, saved routines, auto-chain)
+ * Version 1.0.0 · 2026-12-22 · v1.0 team release (multi-step undo, gap-free timeline edits, more settings)
+ * Built on 0.3.0 · 2026-12-22 (lap timer, equipment lanes, saved routines, auto-chain).
  * Built on 0.2.0 · 2026-12-18 (Phase 2, field-ready). Data from 0.2 upgrades in place; nothing is removed.
  * The "brain" of the app with no screen code: data model, timing math,
  * NEXT prediction, cycle numbering, export check + auto-tidy, export builder.
@@ -9,7 +10,7 @@
 (function (root) {
   'use strict';
 
-  const APP_VERSION = '0.3.0';
+  const APP_VERSION = '1.0.0';
   const SCHEMA = 3;
   const VALUES = ['VA', 'NVAN', 'NVA'];
   const DAY_MS = 86400000;
@@ -219,6 +220,26 @@
     return state;
   }
 
+  /** Phone settings (this phone only, not in the study pack). v1.0 adds everything after autoSnapMin. */
+  function defaultSettings() {
+    return {
+      bigButtons: false, sound: true, photoMaxPx: 1600, clearDays: 30, autoSnapMin: 30,
+      undoSec: 10, // how long the Undo bar stays up (0 = until I close it)
+      undoDepth: 20, // how many taps Undo can step back through, per job
+      chainOnBack: true, // ↩ Back can set off auto-chain rules (not when coming back from Talk to IE)
+      gapFill: 'prev', // Edit → Delete row: prev | next | split | none
+      joinEdits: true, // Edit → changing a row's times also moves the rows touching it
+      msgTime: 1, // pop-up message time multiplier (1 normal, 1.6 longer, 2.5 longest)
+      vibrate: true, // short buzz on each tap and on reminders
+      backdateSecs: '15,30,60', // the "started earlier" buttons
+      nextCount: 3, // NEXT suggestion buttons per worker (1-3)
+      autoWake: false, // keep the screen on automatically while a job is open
+      textSize: 100, // % of normal
+      theme: 'auto', // auto | light | dark
+      snoozeMin: 5, // reminder snooze minutes
+    };
+  }
+
   function emptyState() {
     return {
       schema: SCHEMA,
@@ -234,7 +255,7 @@
       recentPhrases: [],
       lastBackupAt: null,
       media: [], // photo / video / voice records (the files themselves live in the phone database)
-      settings: { bigButtons: false, sound: true, photoMaxPx: 1600, clearDays: 30, autoSnapMin: 30 },
+      settings: defaultSettings(),
       lastSnapshotAt: null,
     };
   }
@@ -1733,6 +1754,167 @@
     return upgradeState(state);
   }
 
+  // =====================================================================
+  // v1.0 · gap-free timeline edits
+  // Every change goes through editRow (flagged "edited", before/after in the raw log).
+  // Time inside a Pause all window is never filled.
+  // =====================================================================
+  function pausesBetween(job, a, b) {
+    if (a == null || b == null || b <= a) return [];
+    return (job && job.pauses ? job.pauses : []).filter((p) => p.start < b && p.end > a);
+  }
+  function laneNeighbors(state, row) {
+    const rows = laneRows(state, row.jobId, row.laneId).filter((r) => r.id !== row.id);
+    const prev = rows.filter((r) => r.start < row.start || (r.start === row.start && r.id < row.id)).pop() || null;
+    const next = rows.find((r) => r.start > row.start || (r.start === row.start && r.id > row.id)) || null;
+    return { prev, next };
+  }
+  /** Gaps and overlaps between rows of one lane: [{a, b, sec, kind: 'gap'|'overlap'|'paused', prevId, nextId}] */
+  function laneGaps(state, job, laneId) {
+    const rows = laneRows(state, job.id, laneId);
+    const out = [];
+    for (let i = 0; i < rows.length - 1; i++) {
+      const r = rows[i];
+      const n = rows[i + 1];
+      if (r.end == null) continue;
+      const sec = secOf(n.start) - secOf(r.end);
+      if (sec >= 1) out.push({ a: r.end, b: n.start, sec, kind: pausesBetween(job, r.end, n.start).length ? 'paused' : 'gap', prevId: r.id, nextId: n.id });
+      else if (sec <= -1) out.push({ a: n.start, b: r.end, sec: -sec, kind: 'overlap', prevId: r.id, nextId: n.id });
+    }
+    return out;
+  }
+  /**
+   * Delete a row and (optionally) fill the time it leaves behind.
+   * fill: 'prev' (row before runs longer) | 'next' (row after starts earlier) | 'split' (meet in the middle) | 'none'
+   * Returns { fill: what was actually done, changed: [rowIds] }.
+   */
+  function deleteRowFill(state, row, fill) {
+    const job = state.jobs.find((j) => j.id === row.jobId);
+    const { prev, next } = laneNeighbors(state, row);
+    const before = clone(row);
+    const wasOpen = row.end == null;
+    const gs = prev && prev.end != null ? Math.min(prev.end, row.start) : row.start; // where the hole starts
+    const ge = next ? next.start : row.end; // where it ends (null = row was still running)
+    row.deleted = 'user';
+    if (row.end == null) row.end = Date.now();
+    log(state, 'row.delete', { studyId: row.studyId, jobId: row.jobId, laneId: row.laneId, rowId: row.id, before, fill });
+    let mode = fill || 'none';
+    if (mode === 'prev' && !prev) mode = next ? 'next' : 'none';
+    if (mode === 'next' && !next) mode = prev ? 'prev' : 'none';
+    if (mode === 'split' && !(prev && next)) mode = prev ? 'prev' : next ? 'next' : 'none';
+    const changed = [];
+    const pz = ge == null ? [] : pausesBetween(job, gs, ge);
+    const setEnd = (r, v, why) => {
+      if (r.end === v) return;
+      editRow(state, r, { end: v }, why);
+      r.auto = (r.auto || []).concat('filled gap (row deleted)');
+      changed.push(r.id);
+    };
+    const setStart = (r, v, why) => {
+      if (r.start === v) return;
+      editRow(state, r, { start: v }, why);
+      r.auto = (r.auto || []).concat('filled gap (row deleted)');
+      changed.push(r.id);
+    };
+    if (mode === 'prev') {
+      if (wasOpen && !next && job && job.status === 'active') {
+        // the running row was deleted: the row before keeps running
+        setEnd(prev, null, 'running again (row after deleted)');
+        const lane = job.lanes.find((l) => l.id === prev.laneId);
+        if (lane) lane.stopped = false;
+      } else {
+        const to = pz.length ? Math.max(prev.end, Math.min.apply(null, pz.map((p) => p.start))) : ge;
+        if (to != null && to > prev.start) setEnd(prev, to, 'time edited (gap filled)');
+      }
+    } else if (mode === 'next') {
+      const from = pz.length ? Math.min(next.start, Math.max.apply(null, pz.map((p) => p.end))) : gs;
+      if (next.end == null || from < next.end) setStart(next, from, 'time edited (gap filled)');
+    } else if (mode === 'split') {
+      if (pz.length) {
+        setEnd(prev, Math.max(prev.end, Math.min.apply(null, pz.map((p) => p.start))), 'time edited (gap filled)');
+        setStart(next, Math.min(next.start, Math.max.apply(null, pz.map((p) => p.end))), 'time edited (gap filled)');
+      } else {
+        const m = Math.round((gs + ge) / 2000) * 1000;
+        setEnd(prev, Math.max(m, prev.start + 1000), 'time edited (gap split)');
+        setStart(next, Math.max(m, prev.start + 1000), 'time edited (gap split)');
+      }
+    }
+    if (wasOpen && job && job.status === 'active' && !(mode === 'prev' && changed.length && prev && prev.end == null)) {
+      const lane = job.lanes.find((l) => l.id === row.laneId);
+      if (lane && !openRow(state, job.id, lane.id)) lane.stopped = true;
+    }
+    return { fill: mode, changed };
+  }
+  /** Can this row (new or edited times) be joined to its neighbours? Returns an error message or ''. */
+  function joinCheck(state, cand) {
+    const rows = laneRows(state, cand.jobId, cand.laneId).filter((r) => r.id !== cand.id);
+    const prev = rows.filter((r) => r.start < cand.start).pop() || null;
+    const next = rows.find((r) => r.start >= cand.start) || null;
+    if (cand.end == null) {
+      if (next) return 'A running row must be the last row for this worker.';
+      if (prev && prev.end == null) return 'This worker already has a running row.';
+      return '';
+    }
+    const container = prev && (prev.end == null || prev.end > cand.end) ? prev : null;
+    if (container && next && next.start < cand.end) return 'This row would overlap two rows. Make it shorter or delete a row first.';
+    if (next && next.end != null && cand.end >= next.end - 999) return 'This row would cover the whole next row. Delete that row first, or make this one shorter.';
+    if (prev && !container && cand.start <= prev.start + 999) return 'This row would cover the whole row before it. Delete that row first, or start this one later.';
+    return '';
+  }
+  /**
+   * Make the rows around this one meet it exactly (no gap, no overlap). If the row sits inside
+   * a longer row, that row is split around it (an inserted row). Pauses are never filled.
+   * Call joinCheck first. Returns [changed or new rowIds].
+   */
+  function joinRow(state, row) {
+    const job = state.jobs.find((j) => j.id === row.jobId);
+    const rows = laneRows(state, row.jobId, row.laneId).filter((r) => r.id !== row.id);
+    const prev = rows.filter((r) => r.start < row.start).pop() || null;
+    const next = rows.find((r) => r.start >= row.start) || null;
+    const changed = [];
+    if (prev && row.end != null && (prev.end == null || prev.end > row.end)) {
+      // inserted inside a longer row: split that row around this one
+      const tail = Object.assign(clone(prev), {
+        id: uid('r'), start: row.end, end: prev.end, method: 'split (row inserted)', edited: 'split around inserted row',
+        auto: ['split around inserted row'], deleted: null, reminders: [], chainRule: undefined,
+      });
+      editRow(state, prev, { end: row.start }, 'split around inserted row');
+      state.rows.push(tail);
+      log(state, 'row.add', { studyId: tail.studyId, jobId: tail.jobId, laneId: tail.laneId, rowId: tail.id, after: clone(tail), why: 'split around inserted row' });
+      changed.push(prev.id, tail.id);
+      return changed;
+    }
+    if (prev && prev.end != null && prev.end !== row.start) {
+      const overlap = prev.end > row.start;
+      if (overlap || !pausesBetween(job, prev.end, row.start).length) {
+        editRow(state, prev, { end: row.start }, 'time edited (joined)');
+        changed.push(prev.id);
+      }
+    }
+    if (next && row.end != null && next.start !== row.end) {
+      const overlap = next.start < row.end;
+      if (overlap || !pausesBetween(job, row.end, next.start).length) {
+        editRow(state, next, { start: row.end }, 'time edited (joined)');
+        changed.push(next.id);
+      }
+    }
+    return changed;
+  }
+  /** Close every gap in one lane by stretching the row before it (skips pauses). Returns the number closed. */
+  function closeGaps(state, job, laneId) {
+    let n = 0;
+    laneGaps(state, job, laneId).forEach((g) => {
+      if (g.kind !== 'gap') return;
+      const r = state.rows.find((x) => x.id === g.prevId);
+      if (!r || r.deleted) return;
+      editRow(state, r, { end: g.b }, 'time edited (gap closed)');
+      r.auto = (r.auto || []).concat('filled gap');
+      n++;
+    });
+    if (n) log(state, 'lane.closeGaps', { studyId: job.studyId, jobId: job.id, laneId, count: n });
+    return n;
+  }
+
   const api = {
     APP_VERSION, VALUES, uid, pad2, normLabel, ymd, durSec, fmtDur, fmtClock, fmt12, excelDateFromYmd, excelTime, parseCode, clone,
     defaultProfile, newStudy, emptyState, study, taskById, catById, liveRows, laneRows, openRow, rowValue, rowLabel, rowKey, keyLabel, taskKind,
@@ -1748,6 +1930,8 @@
     lapNumbers, lapStats, lapRuns, currentLap, lapTask, lapText,
     collapseKeys, routineById, routineFor, routineProgress, routineFromLane, routineText,
     chainText, chainSig, runChains, suggestChains, equipSummary, equipText,
+    // v1.0
+    defaultSettings, pausesBetween, laneNeighbors, laneGaps, deleteRowFill, joinCheck, joinRow, closeGaps,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.TSCore = api;

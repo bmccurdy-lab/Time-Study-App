@@ -1,4 +1,4 @@
-/* Time Study Field App — styles.css — v0.3.0 · 2026-12-22 (v0.3 additions at the end)
+/* Time Study Field App — styles.css — v1.0.0 · 2026-12-22 (v0.3 and v1.0 additions at the end)
    Big buttons, plain look, color means value: green VA · amber NVAN · red NVA · grey not set */
 :root {
   --navy: #0f2a44; --teal: #0ea5a4; --bg: #f1f5f9; --card: #ffffff; --ink: #0f172a; --muted: #64748b; --line: #e2e8f0;
@@ -9,14 +9,16 @@
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not(.light) {
     --bg: #0b1220; --card: #111a2b; --ink: #e5e7eb; --muted: #94a3b8; --line: #1f2a3d;
     --va-bg: #0f2e1c; --nvan-bg: #33270b; --nva-bg: #3a1414; --none-bg: #1b2434;
     --warn-bg: #2a1d0e; --warn-line: #9a5b1c; --hi-bg: #0c2a2e;
   }
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
+html { font-size: 16px; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; line-height: 1.4; }
+body { font-size: 1rem; }
 body { padding-bottom: env(safe-area-inset-bottom); touch-action: manipulation; }
 button, input, select, textarea { font: inherit; color: inherit; }
 h2 { font-size: 1.25rem; margin: .2rem 0 .6rem; } h3 { font-size: 1.05rem; margin: .2rem 0 .5rem; } h4 { margin: .8rem 0 .3rem; font-size: .9rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
@@ -80,7 +82,7 @@ label.check.line { padding: .45rem 0; border-bottom: 1px solid var(--line); marg
 /* tags */
 .tag { display: inline-block; font-style: normal; font-size: .72rem; padding: .05rem .45rem; border-radius: 999px; background: var(--none-bg); color: var(--muted); font-weight: 600; }
 .tag.warn { background: var(--nvan-bg); color: #92400e; } .tag.ok { background: var(--va-bg); color: #166534; } .tag.hi { background: var(--hi-bg); color: var(--teal); }
-@media (prefers-color-scheme: dark) { .tag.warn { color: #fcd34d; } .tag.ok { color: #86efac; } }
+@media (prefers-color-scheme: dark) { :root:not(.light) .tag.warn { color: #fcd34d; } :root:not(.light) .tag.ok { color: #86efac; } }
 
 /* value colors */
 .v-va { --v: var(--va); --vbg: var(--va-bg); } .v-nvan { --v: var(--nvan); --vbg: var(--nvan-bg); } .v-nva { --v: var(--nva); --vbg: var(--nva-bg); } .v-none { --v: var(--none); --vbg: var(--none-bg); }
@@ -244,3 +246,36 @@ ol.steps li::before { content: counter(s) "."; min-width: 1.7rem; font-weight: 7
 ol.steps li span { flex: 1; min-width: 0; }
 body.big .eqs { min-height: 64px; font-size: .95rem; }
 body.big .next-row .lapbtn { min-height: 72px; font-size: 1.15rem; }
+
+/* ===== v1.0 additions (2026-12-22) ===== */
+/* theme chosen in Settings (auto = follow the phone) */
+:root.light { color-scheme: light; }
+:root.dark {
+  color-scheme: dark;
+  --bg: #0b1220; --card: #111a2b; --ink: #e5e7eb; --muted: #94a3b8; --line: #1f2a3d;
+  --va-bg: #0f2e1c; --nvan-bg: #33270b; --nva-bg: #3a1414; --none-bg: #1b2434;
+  --warn-bg: #2a1d0e; --warn-line: #9a5b1c; --hi-bg: #0c2a2e;
+}
+:root.dark .tag.warn { color: #fcd34d; } :root.dark .tag.ok { color: #86efac; }
+/* multi-step undo */
+.icon.txt { font-size: .8rem; font-weight: 700; padding: 0 .55rem; position: relative; }
+.icon.txt sup { font-size: .62rem; margin-left: .15rem; background: var(--teal); border-radius: 999px; padding: 0 .3rem; vertical-align: top; }
+.undo { position: relative; }
+.undo .undo-btn { background: var(--teal); border-color: var(--teal); }
+.undo .undo-btn small { font-weight: 600; opacity: .9; }
+.undo-top { flex: 1 1 100%; display: flex; align-items: center; gap: .4rem; min-width: 0; }
+.undo-top .what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.undo .undo-x { flex: none; min-height: 32px; padding: .1rem .55rem; color: #cbd5e1; background: transparent; border-color: transparent; }
+/* checkbox / radio with the text beside it (Settings, Delete row, row editor) */
+label.check.opt { flex-wrap: nowrap; align-items: flex-start; }
+label.check.opt input { margin-top: .1rem; }
+label.check.opt span { flex: 1; min-width: 0; }
+label.check.opt small { display: block; }
+.undo-left { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255,255,255,.08); }
+.undo-left span { display: block; height: 100%; width: 100%; background: var(--teal); transition: width 1s linear; }
+/* timeline gap / overlap markers */
+.gapline { font-size: .78rem; font-weight: 600; margin: -.1rem 0 .1rem .4rem; padding: .1rem .5rem; border-left: 3px dashed var(--nvan); color: var(--muted); }
+.gapline.overlap { border-left-color: var(--nva); }
+.gapline.paused { border-left-color: var(--none); }
+.row.nowrap { flex-wrap: nowrap; margin: 0; }
+.tight-p { margin-top: -.2rem; }
